@@ -1,0 +1,118 @@
+From 8728efaaad9f6d6972497c9c1dfeb5b8f0c4a994 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 5 Nov 2026 15:54:48 -0800
+Subject: [PATCH 384/387] DOS-PORT: patch 0384 -- GUS: a clip's tail is flushed
+ and played; a sound ends when the stream has drained
+
+WHY: on the GUS backend a played clip never finished. The hub's gus_pcm_stream
+uploads only full 4 KB chunks, so a clip's final partial chunk (all of a clip
+under 4 KB -- every 5 Days footstep) stayed in its pending buffer: never heard,
+and queued() never reached 0, so OpenAlSource::IsEmpty() -- which read "nothing
+left host-side" as "played out" -- never became true. AudioPlayer::Poll() never
+reached PlayStateFinished, the AGS channel stayed busy (a repeated sound moved to
+a new channel: GUSC16 2026-11-05, sound 10 on channels 6 then 7), the GF1 voice
+stayed allocated, and the stream counted an underrun on every pump from the clip's
+last full chunk on: GUSC16's underruns=39,631 (dosags docs/lab/GUS-FINDINGS.md).
+
+WHAT: uses the hub API added for this (sdl-dos-ports gus-pcm-fix, gus_pcm_stream
+flush/drained):
+- dos_audio_mixer_voice_set_source_done(voice, true) -- the path AudioPlayer::Poll
+  already takes every poll once the decoder is at end of data with nothing pending
+  (patch 0198) -- now also calls gus_pcm_stream_flush(), which pads the tail with
+  silence to a full chunk so it is staged and played. Idempotent.
+- new dos_audio_mixer_voice_drained(): GUS requires the source-done flag (decoder at
+  end of data, nothing pending in AudioPlayer) AND gus_pcm_stream_drained() (nothing
+  pending, nothing staged, voice finished) -- drained() alone also reads true after a
+  genuine mid-clip underrun, which must not end the sound; SB keeps exactly the old
+  test (voice ring empty).
+- OpenAlSource::IsEmpty() uses it, so a GUS sound finishes when it has played out,
+  and only then.
+SB path: no behaviour change (drained == queued() == 0 there).
+
+Needs the patched hub shared/audio/gus_pcm_stream.{c,h} (GUS_PCM_STREAM_HAS_FLUSH);
+does not build against an older .sdl-dos-ports pin.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Engine/media/audio/openalsource.cpp     |  5 ++++-
+ Engine/platform/dos/dos_audio_mixer.cpp | 18 ++++++++++++++++++
+ Engine/platform/dos/dos_audio_mixer.h   | 14 +++++++++++++-
+ 3 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/Engine/media/audio/openalsource.cpp b/Engine/media/audio/openalsource.cpp
+index 644532395..4709ee08c 100644
+--- a/Engine/media/audio/openalsource.cpp
++++ b/Engine/media/audio/openalsource.cpp
+@@ -45,7 +45,10 @@ OpenAlSource::~OpenAlSource()
+ 
+ bool OpenAlSource::IsEmpty() const
+ {
+-    return _voice < 0 || dos_audio_mixer_voice_queued(_voice) == 0u;
++    // DOS-PORT patch 0384: "played out", not "nothing left host-side" -- on
++    // GUS the last chunk can still be staged or sounding when queued() is 0.
++    // Same result as before on SB (an empty voice ring).
++    return _voice < 0 || dos_audio_mixer_voice_drained(_voice);
+ }
+ 
+ size_t OpenAlSource::PutData(const SoundBufferPtr &data)
+diff --git a/Engine/platform/dos/dos_audio_mixer.cpp b/Engine/platform/dos/dos_audio_mixer.cpp
+index ed0393ff4..db14fdff2 100644
+--- a/Engine/platform/dos/dos_audio_mixer.cpp
++++ b/Engine/platform/dos/dos_audio_mixer.cpp
+@@ -562,6 +562,24 @@ void dos_audio_mixer_voice_set_source_done(int voice, bool done)
+     if (voice < 0 || voice >= DOS_AUDIO_MIXER_MAX_VOICES || !g_voices[voice].used)
+         return;
+     g_voices[voice].source_done = done;
++    // DOS-PORT patch 0384: end of the clip's data -- have the GUS stream pad
++    // and stage its partial tail instead of holding it forever.
++    if (done && g_voices[voice].gus_stream)
++        gus_pcm_stream_flush(g_voices[voice].gus_stream);
++}
++
++bool dos_audio_mixer_voice_drained(int voice)
++{
++    if (voice < 0 || voice >= DOS_AUDIO_MIXER_MAX_VOICES || !g_voices[voice].used)
++        return true;
++    const Voice &v = g_voices[voice];
++    // DOS-PORT patch 0384: GUS -- the stream has played out AND the source has
++    // no more data (set every poll by AudioPlayer::Poll before it asks).
++    // gus_pcm_stream_drained() alone also reads true after a genuine mid-clip
++    // underrun with nothing pending, which must not end the sound.
++    if (v.gus_stream)
++        return v.source_done && gus_pcm_stream_drained(v.gus_stream);
++    return v.ring.size() - v.read_pos == 0u;
+ }
+ 
+ void dos_audio_mixer_voice_set_volume(int voice, float volume)
+diff --git a/Engine/platform/dos/dos_audio_mixer.h b/Engine/platform/dos/dos_audio_mixer.h
+index 1165f3660..54df915fd 100644
+--- a/Engine/platform/dos/dos_audio_mixer.h
++++ b/Engine/platform/dos/dos_audio_mixer.h
+@@ -146,6 +146,14 @@ size_t dos_audio_mixer_voice_queued(int voice);
+ 
+ // DOS-PORT patch 0377: one "DOS-PORT voicering ..." line (the ring bound's witness) to `log` (RUNMANI.LOG at exit).
+ void dos_audio_mixer_ring_report(FILE *log);
++// DOS-PORT patch 0384: true once everything written to the voice has been
++// played out -- the "sound is over" signal. SB: the voice ring is empty
++// (identical to queued() == 0, as before). GUS: the source is done (patch
++// 0198's flag) AND gus_pcm_stream_drained() -- nothing pending host-side, no
++// half staged in GF1 DRAM, voice finished.
++// queued() == 0 is NOT that on GUS: the last chunk can still be staged or
++// sounding, and before 0384 a sub-chunk tail never left the pending buffer.
++bool dos_audio_mixer_voice_drained(int voice);
+ // Marks the voice active (mixed into the output) or inactive (silent,
+ // ring left untouched so a Pause() can Resume() without losing data).
+ void dos_audio_mixer_voice_set_active(int voice, bool active);
+@@ -156,7 +164,11 @@ void dos_audio_mixer_voice_set_volume(int voice, float volume);
+ // Tells the mixer the voice's source has no more data to hand over (the
+ // decoder reached end of data and nothing is pending). Only changes how an
+ // empty ring is counted: a drain (clip ended) or an underrun (starved
+-// mid-clip). Cleared by dos_audio_mixer_voice_stop().
++// mid-clip). Cleared by dos_audio_mixer_voice_stop(). DOS-PORT patch 0384:
++// on GUS, done=true also calls gus_pcm_stream_flush(), which pads the
++// clip's final partial chunk with silence so it is uploaded and played
++// (the stream only uploads full chunks). Idempotent; the caller sets it
++// every poll.
+ void dos_audio_mixer_voice_set_source_done(int voice, bool done);
+ 
+ // Services every active voice. SB: mixes every active voice's pending PCM

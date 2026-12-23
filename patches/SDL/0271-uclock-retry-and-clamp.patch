@@ -1,0 +1,109 @@
+From af8327ef04851fe9dcef3c9e9d2792be1b53059b Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 03:28:33 -0800
+Subject: [PATCH] dos: patch 0271 -- the clock reads again when the BIOS tick
+ moved, and never steps back
+
+WHY: 0198 made uclock() safe against the Sound Blaster interrupt by turning interrupts off for the whole call.
+A counter that reloads just before the latch then leaves IRQ 0 waiting: the BIOS tick is old, the count is new,
+and the clock reads 54.9 ms low. On a Pentium OverDrive 1 read in 42,000 to 47,000 did. The engine clock clamps
+it; SDL_GetPerformanceCounter, SDL_Delay and the engine's own timing did not.
+
+WHAT: the wrapper looks at the BIOS tick before the read and again with interrupts back on; if it moved, it reads
+again. The read itself is still in one piece, as 0198 needs. A caller with interrupts off gets 0198's behaviour.
+dos_perf_now() also never returns less than its last value, because the 8254 latch gives small steps back of its
+own, nearly all under 1 ms.
+
+PROOF (the design, in a probe on the Gateway): 0 steps of one tick in 12.9 million reads, 159 and 164 with 0198
+in the same run, about 0.6 us more a read. Asking the interrupt controller instead still left 139.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/timer/dos/SDL_dosuclockwrap.c | 28 +++++++++++++++++++++++++---
+ src/timer/dos/SDL_systimer.c      | 15 ++++++++++++++-
+ 2 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/src/timer/dos/SDL_dosuclockwrap.c b/src/timer/dos/SDL_dosuclockwrap.c
+index ce4a5d7b3..8de4011df 100644
+--- a/src/timer/dos/SDL_dosuclockwrap.c
++++ b/src/timer/dos/SDL_dosuclockwrap.c
+@@ -22,6 +22,8 @@
+ 
+ #ifdef SDL_TIMER_DOS
+ 
++#include <go32.h>        /* _dos_ds */
++#include <sys/farptr.h>
+ #include <time.h> /* uclock_t */
+ #include <SDL3/SDL_dosident.h>
+ 
+@@ -50,8 +52,21 @@
+ extern uclock_t __real_uclock(void);
+ uclock_t __wrap_uclock(void);
+ 
++/* dosags patch 0271: no step back of one BIOS tick.
++
++   uclock() pairs the BIOS tick at 0040:006C with the latched count, and reads again only if the tick changed
++   between its two looks at it. With interrupts off for the whole call, a counter that reloads just before the latch
++   leaves IRQ 0 waiting: both looks see the old tick, the count is the new one, and the result is 54.9 ms low.
++   Measured on a Pentium OverDrive (dosags docs/lab/uclock/uclkprb.c, 2026-12-22): 159 to 186 such reads in 7.4
++   million; libc's uclock() with interrupts on: none. Asking the interrupt controller whether IRQ 0 waits still left
++   134 to 144 of them.
++
++   So the wrapper looks at the tick itself, before the read and again once interrupts are back on. A waiting IRQ 0 is
++   served in between and moves the tick, and then the read is done again: none in 12.9 million reads. Needs the
++   caller's interrupts on. A caller at IF=0 (an interrupt handler) still gets what 0198 gave it. */
+ static volatile int dos_uclock_initialised = 0;
+ static Uint32 dos_uclock_first_calls = 0, dos_uclock_wrapped_calls = 0;
++#define DOS_UCLOCK_EFLAGS_IF 0x200UL
+ 
+ uclock_t __wrap_uclock(void)
+ {
+@@ -63,9 +78,16 @@ uclock_t __wrap_uclock(void)
+         dos_uclock_initialised = 1;
+         return r;
+     }
+-    __asm__ __volatile__("pushfl\n\tpopl %0\n\tcli" : "=r"(flags) : : "memory");
+-    r = __real_uclock();
+-    __asm__ __volatile__("pushl %0\n\tpopfl" : : "r"(flags) : "memory", "cc");
++    for (;;) {
++        const unsigned long tick = _farpeekl(_dos_ds, 0x46C);
++        __asm__ __volatile__("pushfl\n\tpopl %0\n\tcli" : "=r"(flags) : : "memory");
++        r = __real_uclock();
++        /* the two nops give a waiting IRQ 0 an instruction boundary before the tick is looked at again */
++        __asm__ __volatile__("pushl %0\n\tpopfl\n\tnop\n\tnop" : : "r"(flags) : "memory", "cc");
++        if (!(flags & DOS_UCLOCK_EFLAGS_IF) || _farpeekl(_dos_ds, 0x46C) == tick) {
++            break;
++        }
++    }
+     dos_uclock_wrapped_calls++;
+     return r;
+ }
+diff --git a/src/timer/dos/SDL_systimer.c b/src/timer/dos/SDL_systimer.c
+index 77f01f512..fefe847ee 100644
+--- a/src/timer/dos/SDL_systimer.c
++++ b/src/timer/dos/SDL_systimer.c
+@@ -51,7 +51,20 @@ static Uint64 dos_perf_now(void)
+     if (SDL_DOSOplTimerTimebaseActive()) {
+         return SDL_DOSOplTimerPumpPerfCounter();
+     }
+-    return (Uint64)uclock();
++    {
++        /* dosags patch 0271: never below the last value. The 8254 latch itself gives small steps back, nearly all under
++           1 ms, with or without the wrapper (measured, see SDL_dosuclockwrap.c), and SDL_SYS_DelayNS's unsigned
++           subtraction would turn one into an early return. An interrupt handler that calls this between the test and
++           the store can only make the value returned here one read old. A step of more than an hour (a midnight
++           libc missed, a set clock) is taken as it is, so the clock cannot stand still for a day. */
++        static Uint64 last = 0;
++        const Uint64 now = (Uint64)uclock();
++        if (now < last && last - now < (Uint64)UCLOCKS_PER_SEC * 3600) {
++            return last;
++        }
++        last = now;
++        return now;
++    }
+ }
+ 
+ Uint64 SDL_GetPerformanceCounter(void)
+-- 
+2.47.3
+

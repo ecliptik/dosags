@@ -1,0 +1,40 @@
+From b7f01f59d808ba8685c7c340c72356af1224cc01 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 04:54:50 -0800
+Subject: [PATCH] DOS-PORT: patch 0392 -- 32-bit games use the card's 24-bit
+ video mode by default (SDL_DOS_PACK24)
+
+WHY: the push to the video card is the largest job in a 32-bit frame of Shards, 130 of 508 ms, and the
+Gateway's Mach64 takes writes in the 32-bit mode at 7.7 MB/s against 27.2 MB/s in the 24-bit one.
+SDL 0210 can already present a 32-bit surface through the 24-bit mode; it was off by default.
+
+WHAT: the port sets the hint, as 0103 does for the other two. SDL_DOS_PACK24=0 turns it off. A card without
+a suitable 24-bit mode, and every 8- and 16-bit game, are as before.
+
+MEASURED (POD-83, one exe, off / on / on / off): 456 / 370 / 369 / 456 ms a frame, start unchanged.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ Engine/platform/base/sys_main.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/Engine/platform/base/sys_main.cpp b/Engine/platform/base/sys_main.cpp
+index 20adfcf8f..64860950d 100644
+--- a/Engine/platform/base/sys_main.cpp
++++ b/Engine/platform/base/sys_main.cpp
+@@ -116,6 +116,12 @@ int sys_main_init(/*config*/) {
+         static const char *const dos_fb_hints[] = {
+             SDL_HINT_DOS_ALLOW_DIRECT_FRAMEBUFFER,
+             SDL_HINT_DOS_PREFER_LFB,
++            // patch 0392: a 32-bit game goes to the 24-bit video mode of the same size, if the card has one with a
++            // linear framebuffer and B,G,R bytes (SDL 0210); else, and for 8- and 16-bit games, nothing changes. Same
++            // colours: only the unused fourth byte is dropped. On the Gateway's Mach64 the 32-bit mode takes writes at
++            // 7.7 MB/s and the 24-bit one at 27.2; Shards in 32-bit goes from 456 to 370 ms a frame (dosags
++            // docs/lab/SHARDS-POD83-2026-12-22.md). SET SDL_DOS_PACK24=0 keeps the 32-bit mode.
++            "SDL_DOS_PACK24",
+         };
+         for (size_t i = 0; i < SDL_arraysize(dos_fb_hints); ++i)
+         {
+-- 
+2.47.3
+

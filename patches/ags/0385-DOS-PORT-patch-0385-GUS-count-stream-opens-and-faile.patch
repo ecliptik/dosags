@@ -1,0 +1,67 @@
+From cdc1bcf7bf50de9d99f69e5e96db1a9ad4ddae3d Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 13:00:55 -0800
+Subject: [PATCH 385/387] DOS-PORT: patch 0385 -- GUS: count stream opens and
+ failed opens, printed at shutdown
+
+WHY: on the GUS backend every played sound opens a gus_pcm_stream when the mixer
+acquires a voice. An open that fails -- no SFX voice left (the GF1 partition is 5
+by default) or GF1 DRAM exhausted -- leaves that sound silent with no trace in any
+log or in audio_vital_status. The 2026-11-05 GUS investigation (docs/lab/
+GUS-FINDINGS.md) had to infer voice exhaustion from a simulation; a run should
+say it.
+
+WHAT: two counters in dos_audio_mixer (GUS path only): streams opened and opens
+that failed. dos_audio_mixer_shutdown() prints one line, "DOS-PORT gusstreams
+opens=<n> open_failures=<n>", before the device closes. audio_vital_status is not
+changed (no scorer reads a new field). Reporting only; no behaviour change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Engine/platform/dos/dos_audio_mixer.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/Engine/platform/dos/dos_audio_mixer.cpp b/Engine/platform/dos/dos_audio_mixer.cpp
+index db14fdff2..eba8a3fb2 100644
+--- a/Engine/platform/dos/dos_audio_mixer.cpp
++++ b/Engine/platform/dos/dos_audio_mixer.cpp
+@@ -162,6 +162,10 @@ uint32_t g_null_capped = 0;
+ uint32_t g_null_vsamples[DOS_AUDIO_MIXER_MAX_VOICES] = {};
+ uclock_t g_null_vstart[DOS_AUDIO_MIXER_MAX_VOICES] = {};
+ int g_underruns = 0;
++// DOS-PORT patch 0385: GUS stream lifecycle witness -- streams opened, and opens
++// that failed (no SFX voice, or GF1 DRAM exhausted: either way that sound is silent).
++// Printed once at shutdown ("DOS-PORT gusstreams ..."); GUS path only.
++unsigned g_gus_opens = 0, g_gus_open_failures = 0;
+ // DOS-PORT patch 0252: PCM chunk accounting. Every chunk mixed while a voice
+ // was active. SDL 0192 keeps the SB silence gate off while content is active,
+ // so each of them must reach the device: pcm_irqs == mixed is exact accounting
+@@ -305,6 +309,7 @@ bool dos_audio_mixer_init()
+         v = Voice();
+     g_underruns = 0;
+     g_drains = 0;
++    g_gus_opens = g_gus_open_failures = 0; // DOS-PORT patch 0385
+     g_mixed_chunks = g_mixed_zero = g_mixed_quiet = 0;   // patch 0252
+     g_owed_silent_irqs = 0;
+     g_owed_at_snap = false;
+@@ -411,6 +416,8 @@ void dos_audio_mixer_shutdown()
+         Debug::Printf(kDbgMsg_Info, "DOS-PORT midionly drained_chunks=%u underruns=%d drains=%d capped_gaps=%u",
+             (unsigned)g_mixed_chunks, g_underruns, g_drains, (unsigned)g_null_capped);
+     g_null_open = false;
++    if (g_gus_open) // DOS-PORT patch 0385
++        Debug::Printf(kDbgMsg_Info, "DOS-PORT gusstreams opens=%u open_failures=%u", g_gus_opens, g_gus_open_failures);
+     if (g_stream)
+     {
+         SDL_DestroyAudioStream(g_stream);
+@@ -446,7 +453,11 @@ int dos_audio_mixer_voice_acquire()
+             // same "every voice is in use" contract as SB's fixed 8.
+             gus_pcm_stream *gs = gus_pcm_stream_open(DOS_AUDIO_MIXER_RATE, DOS_AUDIO_MIXER_CHANNELS, GUS_STREAM_CHUNK_BYTES);
+             if (!gs)
++            {
++                g_gus_open_failures++; // DOS-PORT patch 0385
+                 return -1;
++            }
++            g_gus_opens++; // DOS-PORT patch 0385
+             g_voices[i] = Voice();
+             g_voices[i].used = true;
+             g_voices[i].gus_stream = gs;

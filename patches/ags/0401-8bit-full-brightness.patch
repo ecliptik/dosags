@@ -1,0 +1,45 @@
+From 9ede15b44b942a298c383fc7de915c6bc0dfc011 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 20:44:33 -0800
+Subject: [PATCH] DOS-PORT: patch 0401 -- 8-bit games at full brightness: widen
+ the 0..63 palette for SDL
+
+SyncPaletteIfNeeded copied Allegro's palette entries (0..63, VGA DAC units)
+into SDL_Color unchanged. SDL_Color runs 0..255 and SDL's DOS backend writes
+value >> 2 to the DAC, so the card got 0..15: every 8-bit game was shown at a
+quarter of its brightness, in play and in fades, since the palette sync was
+added. Widen with Allegro's own _rgb_scale_6; >> 2 gives the 0..63 value back
+exactly for all 64 steps. 16- and 32-bit games don't use this path.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Engine/gfx/ali3dsw.cpp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/Engine/gfx/ali3dsw.cpp b/Engine/gfx/ali3dsw.cpp
+index 61d9651d0..877cb3a30 100644
+--- a/Engine/gfx/ali3dsw.cpp
++++ b/Engine/gfx/ali3dsw.cpp
+@@ -1272,12 +1272,16 @@ bool SDLRendererGraphicsDriver::SyncPaletteIfNeeded(SDL_Surface *win_surface)
+     // carry a meaningful alpha (transparency is expressed as a reserved
+     // mask *index*, not a low-alpha palette color), so every synced color
+     // is forced fully opaque here rather than passed through unchanged.
++    // Allegro's palette runs 0..63 (VGA DAC units), SDL_Color 0..255: widen
++    // with Allegro's own table. SDL's DOS backend writes value >> 2 to the
++    // DAC, which gives back exactly the 0..63 value. Passed unwidened, every
++    // 8-bit game was shown at a quarter of its brightness.
+     SDL_Color sdl_colors[PAL_SIZE];
+     for (int i = 0; i < PAL_SIZE; ++i)
+     {
+-        sdl_colors[i].r = al_pal[i].r;
+-        sdl_colors[i].g = al_pal[i].g;
+-        sdl_colors[i].b = al_pal[i].b;
++        sdl_colors[i].r = static_cast<Uint8>(_rgb_scale_6[al_pal[i].r & 63]);
++        sdl_colors[i].g = static_cast<Uint8>(_rgb_scale_6[al_pal[i].g & 63]);
++        sdl_colors[i].b = static_cast<Uint8>(_rgb_scale_6[al_pal[i].b & 63]);
+         sdl_colors[i].a = SDL_ALPHA_OPAQUE;
+     }
+     if (!SDL_SetPaletteColors(pal, sdl_colors, 0, PAL_SIZE))
+-- 
+2.47.3
+

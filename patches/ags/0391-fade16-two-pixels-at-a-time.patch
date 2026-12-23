@@ -1,0 +1,88 @@
+From e7ee5190bda65f3a299832524fcab60e50cceb84 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 04:25:11 -0800
+Subject: [PATCH] DOS-PORT: patch 0391 -- the 16-bit fade step works on two
+ pixels at a time (DOSAGS_FADEPAIR)
+
+WHY: in AGS Quest on the Pentium OverDrive the fade step is the largest job in room changes: 15.5 s of
+the 44.9 s in long ticks (docs/lab/flame/2026-12-22). 0123's loop reads and stores 16 bits a pixel, and
+each store is a bus cycle.
+
+WHAT: one 32-bit read and store for two pixels, with the same table values shifted into place beforehand;
+a pair equal to the one before reuses its result. Same bytes, same steps, same look.
+DOSAGS_FADEPAIR=0 keeps 0123's loop in the same binary.
+
+CHECK: docs/lab/fade/fadebench.c compares both over 84 steps (three fade colours, odd starts and widths).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ Engine/ac/screen.cpp | 53 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/Engine/ac/screen.cpp b/Engine/ac/screen.cpp
+index dd76b211d..f8d4cdc6c 100644
+--- a/Engine/ac/screen.cpp
++++ b/Engine/ac/screen.cpp
+@@ -408,6 +408,59 @@ public:
+         }
+         for (int i = 0; i < 64; i++)
+             lg[i] = (uint16_t)(((i * a + cg * ia) / 255) & 0x3F);
++        // DOS-PORT patch 0391: two pixels at a time, with the same table values and so the same bytes. One 32-bit
++        // read and one 32-bit store replace two 16-bit ones (a Pentium does not allocate a cache line on a write
++        // miss, so each store is a bus cycle), the entries are shifted into place beforehand, and a pair equal to
++        // the one before reuses its result. DOSAGS_FADEPAIR=0 keeps 0123's loop in the same binary.
++        static int pair = -1;
++        if (pair < 0)
++        {
++            const char *e = getenv("DOSAGS_FADEPAIR");
++            pair = (e && e[0] == '0' && e[1] == 0) ? 0 : 1;
++        }
++        if (pair)
++        {
++            struct { uint32_t r0[32], g0[64], b0[32], r1[32], g1[64], b1[32]; } t;
++            for (int i = 0; i < 32; i++)
++            {
++                t.r0[i] = (uint32_t)lr[i] << 11; t.r1[i] = t.r0[i] << 16;
++                t.b0[i] = lb[i];                 t.b1[i] = t.b0[i] << 16;
++            }
++            for (int i = 0; i < 64; i++)
++            {
++                t.g0[i] = (uint32_t)lg[i] << 5;  t.g1[i] = t.g0[i] << 16;
++            }
++            const auto two = [&t](uint32_t v) -> uint32_t {
++                return t.b0[v & 31] | t.g0[(v >> 5) & 63] | t.r0[(v >> 11) & 31] |
++                       t.b1[(v >> 16) & 31] | t.g1[(v >> 21) & 63] | t.r1[v >> 27];
++            };
++            for (int y = 0; y < h; y++)
++            {
++                const uint16_t *src = (const uint16_t *)_bmpFrame->GetScanLine(y);
++                uint16_t *dst = (uint16_t *)_bmpBuff->GetScanLineForWriting(_view.Top + y) + _view.Left;
++                int n = w;
++                if (n > 0 && ((uintptr_t)dst & 2))
++                {
++                    *dst++ = (uint16_t)two(*src++);
++                    n--;
++                }
++                uint32_t last = 0, out = two(0);
++                for (; n >= 2; n -= 2, src += 2, dst += 2)
++                {
++                    uint32_t v;
++                    memcpy(&v, src, 4);
++                    if (v != last)
++                    {
++                        last = v;
++                        out = two(v);
++                    }
++                    memcpy(dst, &out, 4);
++                }
++                if (n)
++                    *dst = (uint16_t)two(*src);
++            }
++            return true;
++        }
+         for (int y = 0; y < h; y++)
+         {
+             const uint16_t *src = (const uint16_t *)_bmpFrame->GetScanLine(y);
+-- 
+2.47.3
+

@@ -1,0 +1,142 @@
+From 87c3e4466f9c472b3013cba6cf0d232d57807457 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 13:01:09 -0800
+Subject: [PATCH 386/387] DOS-PORT: patch 0386 -- GUS: keep a released voice's
+ PCM stream for the next sound instead of closing it
+
+WHY: the GUS mixer opened a gus_pcm_stream every time it acquired a voice -- once
+per played sound -- and closed it on release. Each open allocates two 4 KB GF1
+DRAM half-buffers that the hub module documents as a session-lifetime allocation:
+the GF1 allocator has no per-region free, and the shared DRAM floor only rises.
+So every sound played spent 8 KB of the card's DRAM for the rest of the session.
+5 Days A Stranger plays a footstep per step (145 in a 75 s click walk on 86Box
+and DOSBox-X), so a walking session runs a 1 MB card out of DRAM in about two
+minutes, less what GUS MIDI's patches hold; from then on every sound fails to
+open and is silent (patch 0385's open_failures shows it).
+
+WHAT: dos_audio_mixer_voice_release() stops the voice's stream and parks it;
+dos_audio_mixer_voice_acquire() takes a parked stream back (gain reset to 1.0, as
+a fresh voice) before opening a new one. Streams are closed only at shutdown. At
+most the peak number of simultaneous sounds is ever opened (bounded by the
+mixer's 8 voices and the GF1's SFX partition), so DRAM use is bounded. The GUS
+underruns= field now sums parked streams too, making it a whole-session total
+(before, a released voice's misses dropped out of it). The 0357 shutdown line
+gains reuses=. SB path unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Engine/platform/dos/dos_audio_mixer.cpp | 57 +++++++++++++++++++++----
+ 1 file changed, 49 insertions(+), 8 deletions(-)
+
+diff --git a/Engine/platform/dos/dos_audio_mixer.cpp b/Engine/platform/dos/dos_audio_mixer.cpp
+index eba8a3fb2..15d6904b4 100644
+--- a/Engine/platform/dos/dos_audio_mixer.cpp
++++ b/Engine/platform/dos/dos_audio_mixer.cpp
+@@ -166,6 +166,16 @@ int g_underruns = 0;
+ // that failed (no SFX voice, or GF1 DRAM exhausted: either way that sound is silent).
+ // Printed once at shutdown ("DOS-PORT gusstreams ..."); GUS path only.
+ unsigned g_gus_opens = 0, g_gus_open_failures = 0;
++// DOS-PORT patch 0386: GUS streams kept for reuse instead of closed on voice release.
++// A gus_pcm_stream's two DRAM half-buffers are a session-lifetime allocation (the
++// hub module has no per-region DRAM free), so opening one per played sound -- what
++// the mixer did -- spent 8 KB of GF1 DRAM per sound for the session. A released
++// voice's stream is stopped and parked here; the next acquire takes it back.
++// Every stream ever opened is in a used voice or here until shutdown, so at most
++// the peak number of simultaneous sounds is ever opened.
++gus_pcm_stream *g_gus_spare[DOS_AUDIO_MIXER_MAX_VOICES];
++int g_gus_nspare = 0;
++unsigned g_gus_reuses = 0;
+ // DOS-PORT patch 0252: PCM chunk accounting. Every chunk mixed while a voice
+ // was active. SDL 0192 keeps the SB silence gate off while content is active,
+ // so each of them must reach the device: pcm_irqs == mixed is exact accounting
+@@ -310,6 +320,7 @@ bool dos_audio_mixer_init()
+     g_underruns = 0;
+     g_drains = 0;
+     g_gus_opens = g_gus_open_failures = 0; // DOS-PORT patch 0385
++    g_gus_reuses = 0;                       // DOS-PORT patch 0386 (g_gus_spare is emptied by shutdown)
+     g_mixed_chunks = g_mixed_zero = g_mixed_quiet = 0;   // patch 0252
+     g_owed_silent_irqs = 0;
+     g_owed_at_snap = false;
+@@ -416,8 +427,9 @@ void dos_audio_mixer_shutdown()
+         Debug::Printf(kDbgMsg_Info, "DOS-PORT midionly drained_chunks=%u underruns=%d drains=%d capped_gaps=%u",
+             (unsigned)g_mixed_chunks, g_underruns, g_drains, (unsigned)g_null_capped);
+     g_null_open = false;
+-    if (g_gus_open) // DOS-PORT patch 0385
+-        Debug::Printf(kDbgMsg_Info, "DOS-PORT gusstreams opens=%u open_failures=%u", g_gus_opens, g_gus_open_failures);
++    if (g_gus_open) // DOS-PORT patch 0385 (reuses=: patch 0386)
++        Debug::Printf(kDbgMsg_Info, "DOS-PORT gusstreams opens=%u open_failures=%u reuses=%u", g_gus_opens,
++            g_gus_open_failures, g_gus_reuses);
+     if (g_stream)
+     {
+         SDL_DestroyAudioStream(g_stream);
+@@ -429,6 +441,11 @@ void dos_audio_mixer_shutdown()
+             gus_pcm_stream_close(v.gus_stream);
+         v = Voice();
+     }
++    while (g_gus_nspare > 0) // DOS-PORT patch 0386
++    {
++        gus_pcm_stream_close(g_gus_spare[--g_gus_nspare]);
++        g_gus_spare[g_gus_nspare] = nullptr;
++    }
+     g_gus_open = false;
+ }
+ 
+@@ -451,13 +468,24 @@ int dos_audio_mixer_voice_acquire()
+             // DOS_AUDIO_MIXER_MAX_VOICES -- see dos_audio_mixer.h's own
+             // "Voice-budget tension" comment) surfaces as acquire failure,
+             // same "every voice is in use" contract as SB's fixed 8.
+-            gus_pcm_stream *gs = gus_pcm_stream_open(DOS_AUDIO_MIXER_RATE, DOS_AUDIO_MIXER_CHANNELS, GUS_STREAM_CHUNK_BYTES);
+-            if (!gs)
++            gus_pcm_stream *gs = nullptr;
++            if (g_gus_nspare > 0) // DOS-PORT patch 0386: reuse a parked stream first
+             {
+-                g_gus_open_failures++; // DOS-PORT patch 0385
+-                return -1;
++                gs = g_gus_spare[--g_gus_nspare];
++                g_gus_spare[g_gus_nspare] = nullptr;
++                gus_pcm_stream_set_volume(gs, 1.0f); // a fresh Voice's gain
++                g_gus_reuses++;
++            }
++            else
++            {
++                gs = gus_pcm_stream_open(DOS_AUDIO_MIXER_RATE, DOS_AUDIO_MIXER_CHANNELS, GUS_STREAM_CHUNK_BYTES);
++                if (!gs)
++                {
++                    g_gus_open_failures++; // DOS-PORT patch 0385
++                    return -1;
++                }
++                g_gus_opens++; // DOS-PORT patch 0385
+             }
+-            g_gus_opens++; // DOS-PORT patch 0385
+             g_voices[i] = Voice();
+             g_voices[i].used = true;
+             g_voices[i].gus_stream = gs;
+@@ -495,7 +523,15 @@ void dos_audio_mixer_voice_release(int voice)
+         g_null_vstart[voice] = 0;
+     }
+     if (g_voices[voice].gus_stream)
+-        gus_pcm_stream_close(g_voices[voice].gus_stream);
++    {
++        // DOS-PORT patch 0386: park the stream (stopped: silent, pending and
++        // staged data dropped) for the next acquire instead of closing it.
++        gus_pcm_stream_stop(g_voices[voice].gus_stream);
++        if (g_gus_nspare < DOS_AUDIO_MIXER_MAX_VOICES)
++            g_gus_spare[g_gus_nspare++] = g_voices[voice].gus_stream;
++        else
++            gus_pcm_stream_close(g_voices[voice].gus_stream); // cannot happen: at most one stream per voice
++    }
+     g_voices[voice] = Voice();
+ }
+ 
+@@ -874,6 +910,11 @@ void dos_audio_mixer_pump()
+             gus_pcm_stream_pump(v.gus_stream);
+             total_underruns += gus_pcm_stream_underrun_count(v.gus_stream);
+         }
++        // DOS-PORT patch 0386: parked streams keep their counts, so the field
++        // stays a whole-session total instead of losing a sound's misses when
++        // its voice is released.
++        for (int i = 0; i < g_gus_nspare; i++)
++            total_underruns += gus_pcm_stream_underrun_count(g_gus_spare[i]);
+         g_underruns = total_underruns;
+         // Deliberately NO SDL_DOSAudioPump() here -- that services the DOS
+         // SB ring/ISR, which does not exist under GUS (see sys_audio_init()'s

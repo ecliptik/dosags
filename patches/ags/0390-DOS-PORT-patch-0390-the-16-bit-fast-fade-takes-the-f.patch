@@ -1,0 +1,71 @@
+From d9f42e920b00cf19efde795ff92244b8a5dff504 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 03:06:57 -0800
+Subject: [PATCH] DOS-PORT: patch 0390 -- the 16-bit fast fade takes the fade
+ colour as 0-255
+
+WHY: 0123 read the fade colour as 6-bit palette values. SetFadeColor stores 0-255,
+so every colour but black overflowed its field and wrapped: a fade to white ran
+through several false brightness ramps. Fades to black were right, so no gate saw it.
+
+WHAT: shift by 3, 2 and 3. DOSAGS_FADEFAST16=0 keeps the stock step in the same
+binary, as 0240's switch does for 32-bit.
+
+PROOF: a fade from white in DOSBox-X, mean level of the frame at each of the 13
+steps against the stock step: at most 2 of 63 levels off, before the fix 46.
+docs/lab/fade/fade16-check.py (dosags) does the same per pixel value for five colours.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ Engine/ac/screen.cpp | 15 ++++++++++++++-
+ Engine/main/quit.cpp |  1 +
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/Engine/ac/screen.cpp b/Engine/ac/screen.cpp
+index ce20067cf..dd76b211d 100644
+--- a/Engine/ac/screen.cpp
++++ b/Engine/ac/screen.cpp
+@@ -374,6 +374,15 @@ public:
+     // target and is a 4-5x improvement.
+     bool DosPortFadeStepFast()
+     {
++        // patch 0390: DOSAGS_FADEFAST16=0 keeps the stock step in the same binary (as 0240's switch does for 32-bit)
++        static int enabled = -1;
++        if (enabled < 0)
++        {
++            const char *e = getenv("DOSAGS_FADEFAST16");
++            enabled = (e && e[0] == '0' && e[1] == 0) ? 0 : 1;
++        }
++        if (!enabled)
++            return false;
+         if (!_bmpBuff || !_bmpFrame)
+             return false;
+         if (_bmpBuff->GetColorDepth() != 16 || _bmpFrame->GetColorDepth() != 16)
+@@ -387,7 +396,11 @@ public:
+         const int a = _fadein ? _alpha : 255 - _alpha;
+         const int ia = 255 - a;
+         uint16_t lr[32], lg[64], lb[32];
+-        const int cr = _fadeCol.r >> 1, cg = _fadeCol.g, cb = _fadeCol.b >> 1; // 6-bit pal -> 5/6/5
++        // DOS-PORT patch 0390: the fade colour is 0-255 per channel (SetFadeColor stores it unscaled, and makecol_depth
++        // above takes the same fields), not a 6-bit palette entry as 0123 assumed. With the old shifts every colour but
++        // black overflowed its field and wrapped: a fade to white ran through several false brightness ramps.
++        // docs/lab/fade/fade16-check.py (dosags) compares both with the engine's own blender.
++        const int cr = _fadeCol.r >> 3, cg = _fadeCol.g >> 2, cb = _fadeCol.b >> 3; // 8 bits -> 5/6/5
+         for (int i = 0; i < 32; i++)
+         {
+             lr[i] = (uint16_t)(((i * a + cr * ia) / 255) & 0x1F);
+diff --git a/Engine/main/quit.cpp b/Engine/main/quit.cpp
+index 556db7e05..2879bb3aa 100644
+--- a/Engine/main/quit.cpp
++++ b/Engine/main/quit.cpp
+@@ -410,6 +410,7 @@ void quit(const char *quitmsg)
+             // that ran differently -- hashed like the rest. Unset
+             // variables contribute nothing, so older cells' hashes stand.
+             "DOSAGS_BREAK_0193",      // patch 0195: control for the screen-equality gate; a diagnostic
++            "DOSAGS_FADEFAST16",      // patch 0390: the 16-bit fast fade step (on by default; 0 = the stock step)
+             "DOSAGS_OBJ_REUSE",       // patch 0389: room objects reuse their prepared image (on by default; 0 = off)
+             "DOSAGS_CHAR_REUSE",      // patch 0369 R2: character reuse (2 = R2a + R2b, on by default since 0370; 0 = off; 1 = R2a)
+             "DOSAGS_CLOCK_CROSSCHECK",
+-- 
+2.47.3
+

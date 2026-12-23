@@ -1,0 +1,42 @@
+From 4afdc87938bb7f864f7cc74c811b805a6a58f6aa Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 13:01:10 -0800
+Subject: [PATCH 387/387] DOS-PORT: patch 0387 -- GUS: a video's sound track
+ ends: VideoPlayer marks its audio source done when both frame queues are
+ empty
+
+WHY: VideoPlayer::ProcessAudio() keeps the video playing while its audio output
+is not IsEmpty(). On the GUS that needs the source-done mark (patch 0384), which
+only AudioPlayer::Poll() set, so a video with sound would never have finished.
+Before 0384 it was no better: the track's last partial 4 KB chunk stayed in the
+stream's pending buffer and queued() never reached 0. Found by review of 0384.
+
+WHAT: when the audio frame queue is empty, pass SetSourceDone(video queue empty).
+Both queues are refilled just before this test (PollImpl), so both being empty
+means the decoder has nothing left. If audio does arrive later, writing it clears
+the stream's end mark again. SB: the mark only moves an empty ring from the
+underrun count to the drain count (patch 0198); when the video ends is unchanged.
+
+Not run: no video with sound has been played on a GUS yet.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ Engine/media/video/videoplayer.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/Engine/media/video/videoplayer.cpp b/Engine/media/video/videoplayer.cpp
+index 44176955a..b3d2adca4 100644
+--- a/Engine/media/video/videoplayer.cpp
++++ b/Engine/media/video/videoplayer.cpp
+@@ -664,6 +664,11 @@ bool VideoPlayer::ProcessAudio()
+     // there's still something being buffered by the audio output
+     if (_audioFrameQueue.empty())
+     {
++        // DOS-PORT patch 0387: with no video frame left either, this is the end
++        // of the clip, not a starved decoder. The GUS output needs to be told:
++        // it holds a partial last chunk until then, and IsEmpty() (patch 0384)
++        // stays false without it, so the video would never finish.
++        _audioOut->SetSourceDone(_videoFrameQueue.empty());
+         _audioOut->Poll();
+         return !_audioOut->IsEmpty();
+     }

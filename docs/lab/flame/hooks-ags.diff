@@ -1,0 +1,52 @@
+diff --git a/Engine/CMakeLists.txt b/Engine/CMakeLists.txt
+index d761d3f5f..c071731de 100644
+--- a/Engine/CMakeLists.txt
++++ b/Engine/CMakeLists.txt
+@@ -475,6 +475,7 @@ target_sources(engine
+     platform/dos/dos_audio_mixer.cpp
+     platform/dos/dos_audio_mixer.h
+     platform/dos/dos_journeys.cpp
++    platform/dos/dos_stackprof.cpp
+     platform/dos/dos_journeys.h
+     platform/dos/dos_midi_backend.cpp
+     platform/dos/dos_midi_backend.h
+diff --git a/Engine/main/engine.cpp b/Engine/main/engine.cpp
+index adf5659cb..557275add 100644
+--- a/Engine/main/engine.cpp
++++ b/Engine/main/engine.cpp
+@@ -1480,6 +1480,9 @@ int initialize_engine(const ConfigTree &startup_opts)
+     // TODO: move *init_game_settings to game init code unit
+     engine_init_game_settings();
+     engine_prepare_to_start_game();
++#ifdef __DJGPP__
++    { extern void dos_stackprof_start(); dos_stackprof_start(); } // LAB ONLY
++#endif
+ 
+     initialize_start_and_play_game(override_start_room, loadSaveGameOnStartup);
+ 
+diff --git a/Engine/main/game_run.cpp b/Engine/main/game_run.cpp
+index 283f3a8bd..af86bd4ed 100644
+--- a/Engine/main/game_run.cpp
++++ b/Engine/main/game_run.cpp
+@@ -1332,6 +1332,9 @@ static void dp_statewit()
+ static void game_loop_update_loop_counter()
+ {
+     GameTimer.LoopCounter++;
++#ifdef __DJGPP__
++    { extern void dos_stackprof_tick(unsigned); dos_stackprof_tick(GameTimer.LoopCounter); } // LAB ONLY
++#endif
+ #ifdef DOSAGS_VMTRACE
+     dp_statewit(); // patch 0360, LAB ONLY
+ #endif
+diff --git a/Engine/main/quit.cpp b/Engine/main/quit.cpp
+index 741c63aad..948882c8e 100644
+--- a/Engine/main/quit.cpp
++++ b/Engine/main/quit.cpp
+@@ -537,6 +537,7 @@ void quit(const char *quitmsg)
+                 snprintf(run_manifest_filename, sizeof(run_manifest_filename), "%s.LOG", safe_tag);
+         }
+ 
++        { extern void dos_stackprof_stop(); dos_stackprof_stop(); } // LAB ONLY
+         FILE *run_manifest_log = fopen(run_manifest_filename, "a");
+         if (run_manifest_log)
+         {

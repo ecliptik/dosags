@@ -1,0 +1,97 @@
+From 9a088dab88399c6a46e71c1fcfdb8ee7da1f95b1 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Mon, 21 Dec 2026 14:26:33 -0800
+Subject: [PATCH] DOS-PORT: patch 0388 -- the frame-gap percentiles at exit
+ (slowest 1%, longest frame), in every flavour
+
+WHY: PLAN-PERF's baseline needs the slowest 1% of frames and the longest one.
+fps_p50/p95 are per-second rates and stalls100 lists only gaps over 100 ms, so
+neither gives it, and the per-tick log (0316) is compiled out of the release
+flavour, which is the build the speeds are quoted from.
+
+WHAT: stall_account() already takes the gap between two presents. Count it in
+1 ms buckets up to 1 s, apart for gaps inside and outside a journey (boot, room
+change, save, load), and print three present_gaps lines (play, journey, all)
+after stall100: p50, p95, p99, p99.9 and the longest.
+
+COST: no extra clock read. One 64-bit divide and an increment per present, and
+8 KB of memory. Nothing is written until exit.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ Engine/platform/dos/dos_journeys.cpp | 39 ++++++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/Engine/platform/dos/dos_journeys.cpp b/Engine/platform/dos/dos_journeys.cpp
+index f2e31a41e..f70c78b71 100644
+--- a/Engine/platform/dos/dos_journeys.cpp
++++ b/Engine/platform/dos/dos_journeys.cpp
+@@ -121,6 +121,11 @@ long s_win_min_nj = -1;
+ long s_presents = 0;
+ long s_stalls = 0, s_stalls_busy = 0;
+ uclock_t s_stall_sum = 0, s_stall_sum_busy = 0, s_stall_max = 0;
++// patch 0388: every present gap in 1 ms buckets, [0] outside journeys, [1] while one was pending; the last
++// bucket holds everything from kGapCap ms up
++enum { kGapCap = 1000 };
++long s_gap_hist[2][kGapCap + 1];
++uclock_t s_gap_max[2] = { 0, 0 };
+ const int kStallListCap = 48;
+ struct StallRec { long t_ms; long ms; bool busy; };
+ StallRec s_list[kStallListCap];
+@@ -189,6 +194,22 @@ void close_window(long count, bool busy)
+     }
+ }
+ 
++// patch 0388: the gap (ms, rounded down; kGapCap = that or more) that pct per mille of the gaps do not exceed
++// (nearest rank), over scope 0 (play), 1 (journeys) or 2 (both)
++long gap_percentile(int scope, long n, long permille)
++{
++    long rank = (long)(((long long)n * permille + 999) / 1000), sum = 0;
++    if (rank < 1)
++        rank = 1;
++    for (int ms = 0; ms <= kGapCap; ++ms)
++    {
++        sum += (scope != 1 ? s_gap_hist[0][ms] : 0) + (scope != 0 ? s_gap_hist[1][ms] : 0);
++        if (sum >= rank)
++            return ms;
++    }
++    return -1;
++}
++
+ void stall_account(uclock_t t)
+ {
+     const bool busy = journey_busy();
+@@ -208,6 +229,12 @@ void stall_account(uclock_t t)
+         return;
+     }
+     const uclock_t gap = t - s_last;
++    {   // patch 0388
++        const long ms = u2ms(gap);
++        s_gap_hist[busy ? 1 : 0][ms < 0 ? 0 : ms > kGapCap ? (long)kGapCap : ms]++;
++        if (gap > s_gap_max[busy ? 1 : 0])
++            s_gap_max[busy ? 1 : 0] = gap;
++    }
+     if (gap > UCLOCKS_PER_SEC / 10)
+     {
+         s_stalls++;
+@@ -665,5 +692,17 @@ void dos_journey_emit(FILE *log)
+     for (int i = 0; i < s_list_n; ++i)
+         fprintf(log, "DOS-PORT stall100 t_ms=%ld ms=%ld journey=%d\n",
+             s_list[i].t_ms, s_list[i].ms, s_list[i].busy ? 1 : 0);
++    // patch 0388: the slow end of the frame gaps, with and without journeys
++    static const char *const kScope[3] = { "play", "journey", "all" };
++    for (int k = 0; k < 3; ++k)
++    {
++        long n = 0;
++        for (int ms = 0; ms <= kGapCap; ++ms)
++            n += (k != 1 ? s_gap_hist[0][ms] : 0) + (k != 0 ? s_gap_hist[1][ms] : 0);
++        const uclock_t mx = k == 2 ? (s_gap_max[0] > s_gap_max[1] ? s_gap_max[0] : s_gap_max[1]) : s_gap_max[k];
++        fprintf(log, "DOS-PORT present_gaps scope=%s n=%ld p50_ms=%ld p95_ms=%ld p99_ms=%ld p999_ms=%ld max_ms=%ld cap_ms=%d\n",
++            kScope[k], n, n ? gap_percentile(k, n, 500) : -1, n ? gap_percentile(k, n, 950) : -1,
++            n ? gap_percentile(k, n, 990) : -1, n ? gap_percentile(k, n, 999) : -1, u2ms(mx), (int)kGapCap);
++    }
+ }
+ #endif // __DJGPP__
+-- 
+2.47.3
+

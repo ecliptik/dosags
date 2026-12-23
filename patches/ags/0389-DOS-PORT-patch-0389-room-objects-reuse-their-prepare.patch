@@ -1,0 +1,222 @@
+From fad8fa7dc3313e5966e88c9b83cb2f2b7296bc4c Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 03:06:56 -0800
+Subject: [PATCH] DOS-PORT: patch 0389 -- room objects reuse their prepared
+ image (DOSAGS_OBJ_REUSE)
+
+WHY: an object that has moved once and then stands still never matches the
+position in its image cache again, because the position is stored only when the
+image is redrawn from the sprite. Every frame then copies the whole cached image
+and re-runs the walk-behind crop-out. On the Shards title five 320x400 objects do
+so: 1.28 MB a frame in 16-bit, at least 103 of 315 ms on a Pentium OverDrive.
+
+WHAT: 0369's R2a for objects. Remember what each finished bitmap was made for
+(bitmap, place, baseline, size, room, background frame, walk-behind mask
+generation, the no-walk-behinds flag); if all of it still holds,
+construct_object_gfx returns "intact". A script's request for the image,
+mark_object_changed and a cache reset drop the record. DOSAGS_OBJ_REUSE=0 = off.
+
+PROOF: the instrumented flavour checks every reuse against a fresh copy and
+crop-out (=2). Nine scenes, and four with every object nudged and re-layered
+every 8 scenes: 9128 reuses, 2720 with a crop, 0 mismatches. The control (=3,
+place and depth ignored) gives 2360. Gateway, one exe, 0 1 1 0: 307 to 233 ms a
+frame in 16-bit, 598 to 456 in 32-bit.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ Engine/ac/draw.cpp   | 114 +++++++++++++++++++++++++++++++++++++++++++
+ Engine/main/quit.cpp |   3 ++
+ 2 files changed, 117 insertions(+)
+
+diff --git a/Engine/ac/draw.cpp b/Engine/ac/draw.cpp
+index 94e4d7bb7..dc1a908a2 100644
+--- a/Engine/ac/draw.cpp
++++ b/Engine/ac/draw.cpp
+@@ -1127,6 +1127,7 @@ void clear_drawobj_cache(bool keep_sprite_callbacks)
+         objcache[i] = ObjectCache();
+     }
+ #ifdef __DJGPP__
++    { extern void dos_obj_forget_all(); dos_obj_forget_all(); }   // patch 0389
+     // patch 0197: object IDs are room-local -- without this, object 0 in a freshly loaded room
+     // would inherit a "valid" flush record (and rect) left over from object 0 in the PREVIOUS
+     // room, and could flush a rect that means nothing in the new room's own coordinate space.
+@@ -1365,9 +1366,75 @@ void on_roomcamera_changed(Camera *cam)
+     invalidate_screen();
+ }
+ 
++#ifdef __DJGPP__
++// DOS-PORT patch 0389 -- room objects reuse their prepared image (DOSAGS_OBJ_REUSE, default on; exactly "0" = off).
++// The cache test in construct_object_gfx compares the object's position with the one stored when the image was last
++// redrawn from the sprite, and nothing stores the position again after that. So an object that has moved once and then
++// stands still never matches: every frame re-copies the whole cached image and re-runs the walk-behind crop-out. On the
++// Shards title five 320x400 objects do so, 1.28 MB a frame in 16-bit; sc_prep_objects took at least 103 of 315 ms on the
++// Pentium OverDrive (2026-12-22). This is 0369's R2a for objects: when everything the crop-out depends on equals what it
++// was when this raw bitmap was last finished, construct_object_gfx returns "intact". Its own test (sprite, mirror, tints,
++// zoom, no change notification) still comes first. Only construct_object_gfx and walkbehinds_cropout write the bitmap.
++struct DosObjFinal
++{
++    const Bitmap *bmp;   // the raw bitmap that was finished; nullptr (DosObjFinal() is all zero) = no record
++    int x, y, basel, w, h, room, bgf, wbg;
++    bool nowb;
++};
++static DosObjFinal dos_obj_final[MAX_ROOM_OBJECTS];
++static int dos_obj_reuse_v = -1;
++long dos_obj_reuse_hits = 0, dos_obj_reuse_px = 0, dos_obj_recopies = 0;
++static bool dos_obj_reuse_on()
++{
++    if (dos_obj_reuse_v < 0)
++    {
++        const char *e = getenv("DOSAGS_OBJ_REUSE");
++        dos_obj_reuse_v = (e && e[0] == '0' && e[1] == 0) ? 0 : 1;
++#ifndef DOSAGS_RELEASE
++        // lab only: 2 = also redo every reused image and compare it byte for byte (mismatches must be 0);
++        // 3 = the same with the position, depth and walk-behind part of the key ignored (the control: must mismatch)
++        if (e && (e[0] == '2' || e[0] == '3') && e[1] == 0) dos_obj_reuse_v = e[0] - '0';
++#endif
++    }
++    return dos_obj_reuse_v != 0;
++}
++#ifndef DOSAGS_RELEASE
++long dos_obj_verified = 0, dos_obj_mismatch = 0, dos_obj_crop_seen = 0;
++static void dos_obj_verify(const ObjectCache &objsav, const ObjTexture &actsp, int atx, int aty, int basel, bool nowb)
++{
++    std::unique_ptr<Bitmap> want(BitmapHelper::CreateBitmapCopy(objsav.image.get()));
++    if (!nowb && drawstate.WalkBehindMethod == DrawOverCharSprite && walkbehinds_cropout(want.get(), atx, aty, basel))
++        dos_obj_crop_seen++;   // a check of an image that no walk-behind touches says less
++    const Bitmap *have = actsp.Bmp.get();
++    bool same = want->GetSize() == have->GetSize() && want->GetColorDepth() == have->GetColorDepth();
++    for (int y = 0; same && y < want->GetHeight(); ++y)
++        same = memcmp(want->GetScanLine(y), have->GetScanLine(y), want->GetWidth() * want->GetBPP()) == 0;
++    dos_obj_verified++;
++    if (!same) dos_obj_mismatch++;
++}
++#endif
++static void dos_obj_forget(int objid)
++{
++    if (objid >= 0 && objid < MAX_ROOM_OBJECTS) dos_obj_final[objid] = DosObjFinal();
++}
++void dos_obj_forget_all() { for (auto &r : dos_obj_final) r = DosObjFinal(); }
++void dos_obj_reuse_report(FILE *log)
++{
++    fprintf(log, "DOS-PORT objreuse_final mode=%d hits=%ld saved_px=%ld recopies=%ld\n",
++        dos_obj_reuse_on() ? dos_obj_reuse_v : 0, dos_obj_reuse_hits, dos_obj_reuse_px, dos_obj_recopies);
++#ifndef DOSAGS_RELEASE
++    fprintf(log, "DOS-PORT objreuse_verify checked=%ld with_crop=%ld mismatches=%ld\n",
++        dos_obj_verified, dos_obj_crop_seen, dos_obj_mismatch);
++#endif
++}
++#endif
++
+ void mark_object_changed(int objid)
+ {
+     objcache[objid].y = -9999;
++#ifdef __DJGPP__
++    dos_obj_forget(objid);   // patch 0389
++#endif
+ }
+ 
+ void reset_drawobj_dynamic_index()
+@@ -2478,6 +2545,9 @@ void prepare_and_add_object_gfx(
+ // assigns parameters, which may further be assigned to a texture.
+ bool construct_object_gfx(int objid, bool force_software)
+ {
++#ifdef __DJGPP__
++    if (force_software) dos_obj_forget(objid);   // patch 0389: a script asks for the image; it may be left without its crop-out
++#endif
+     const RoomObject &obj = objs[objid];
+     const int sprite_id = spriteset.DoesSpriteExist(obj.num) ? obj.num : 0;
+ 
+@@ -2497,6 +2567,9 @@ bool construct_object_gfx(int objid, bool force_software)
+         force_software);
+ }
+ 
++#ifdef __DJGPP__
++extern int dos_cr_wb_gen;   // ac/walkbehind.cpp, patch 0369: the walk-behind mask's generation
++#endif
+ void prepare_objects_for_drawing()
+ {
+     set_our_eip(32);
+@@ -2538,11 +2611,52 @@ void prepare_objects_for_drawing()
+         int usebasel = obj.get_baseline();
+ 
+         // Generate raw bitmap in ObjTexture and store parameters in ObjectCache.
++#ifdef __DJGPP__
++        // patch 0389: is the raw bitmap still the finished one, for the same place, depth, room and walk-behinds?
++        const bool _or = dos_obj_reuse_on() && !hw_accel && objid < MAX_ROOM_OBJECTS;
++        const bool _or_nowb = (obj.flags & OBJF_NOWALKBEHINDS) != 0;
++        const int _or_basel = usebasel;
++        if (_or)
++        {
++            const DosObjFinal &r = dos_obj_final[objid];
++            dos_cr_allow = r.bmp && r.bmp == actsp.Bmp.get() && actsp.Ddb && walk_behind_baselines_changed == 0 &&
++                r.x == atx && r.y == aty && r.basel == _or_basel && r.nowb == _or_nowb &&
++                r.w == obj.last_width && r.h == obj.last_height &&
++                r.room == displayed_room && r.bgf == play.bg_frame && r.wbg == dos_cr_wb_gen;
++#ifndef DOSAGS_RELEASE
++            if (dos_obj_reuse_v == 3) dos_cr_allow = r.bmp && r.bmp == actsp.Bmp.get() && actsp.Ddb;   // the control
++#endif
++            dos_cr_hit = 0;
++        }
++#endif
+         bool actsp_modified = !construct_object_gfx(objid, false);
++#ifdef __DJGPP__
++        if (_or)
++        {
++            if (dos_cr_hit) { dos_obj_reuse_hits++; dos_obj_reuse_px += (long)actsp.Bmp->GetWidth() * actsp.Bmp->GetHeight(); }
++#ifndef DOSAGS_RELEASE
++            if (dos_cr_hit && dos_obj_reuse_v >= 2) dos_obj_verify(objsav, actsp, atx, aty, _or_basel, _or_nowb);
++#endif
++            dos_cr_allow = 0; dos_cr_hit = 0;
++        }
++        if (actsp_modified) dos_obj_recopies++;
++#endif
+         // Prepare the object texture
+         prepare_and_add_object_gfx(objsav, actsp, actsp_modified,
+             Size(obj.last_width, obj.last_height), atx, aty, usebasel,
+             (obj.flags & OBJF_NOWALKBEHINDS) == 0, obj.transparent, hw_accel);
++#ifdef __DJGPP__
++        // patch 0389: what this finished bitmap was made for. Only a bitmap finished here is recorded: one that
++        // construct_object_gfx's own position test kept as it was leaves the record alone.
++        if (_or && actsp_modified)
++        {
++            if (walk_behind_baselines_changed == 0)
++                dos_obj_final[objid] = { actsp.Bmp.get(), atx, aty, _or_basel, (int)obj.last_width, (int)obj.last_height,
++                                         displayed_room, play.bg_frame, dos_cr_wb_gen, _or_nowb };
++            else
++                dos_obj_forget(objid);
++        }
++#endif
+         // Finally, add the texture to the draw list
+         add_to_sprite_list(actsp.Ddb, atx, aty, usebasel, actsp.DrawIndex);
+ #ifdef __DJGPP__
+diff --git a/Engine/main/quit.cpp b/Engine/main/quit.cpp
+index 741c63aad..556db7e05 100644
+--- a/Engine/main/quit.cpp
++++ b/Engine/main/quit.cpp
+@@ -35,6 +35,7 @@
+ #include "media/audio/sdldecoder.h" // dos_pcm_cache_report(), patch 0216
+ namespace AGS { namespace Engine { void dos_rp_report(FILE *log); } } // DOS-PORT patch 0319 (route_finder_impl_legacy.cpp)
+ void dos_gc2_report(FILE *log);   // DOS-PORT patch 0372 (ac/draw.cpp)
++void dos_obj_reuse_report(FILE *log);   // DOS-PORT patch 0389 (ac/draw.cpp)
+ #include "main/dos_port_tick_timing.h" // DosPortTickTiming, patch 0079
+ #include <SDL3/SDL_dosident.h> // SDL_DOSVideoIsBankedMode()/SDL_DOSVideoGetBankSwitchCount(), patch 0085
+ #endif
+@@ -409,6 +410,7 @@ void quit(const char *quitmsg)
+             // that ran differently -- hashed like the rest. Unset
+             // variables contribute nothing, so older cells' hashes stand.
+             "DOSAGS_BREAK_0193",      // patch 0195: control for the screen-equality gate; a diagnostic
++            "DOSAGS_OBJ_REUSE",       // patch 0389: room objects reuse their prepared image (on by default; 0 = off)
+             "DOSAGS_CHAR_REUSE",      // patch 0369 R2: character reuse (2 = R2a + R2b, on by default since 0370; 0 = off; 1 = R2a)
+             "DOSAGS_CLOCK_CROSSCHECK",
+             "DOSAGS_ENGLEV",          // engine levers 1 + 2 (on by default; 0 = off)
+@@ -954,6 +956,7 @@ void quit(const char *quitmsg)
+             AGS::Engine::dos_pcm_cache_report(run_manifest_log);
+             AGS::Engine::dos_rp_report(run_manifest_log); // DOS-PORT patch 0319
+             dos_gc2_report(run_manifest_log);              // DOS-PORT patch 0372
++            dos_obj_reuse_report(run_manifest_log);   // DOS-PORT patch 0389
+             dos_audio_mixer_ring_report(run_manifest_log); // DOS-PORT patch 0377
+             // patch 0217: SDL 0198's IRQ-safe uclock() -- first = calls made with the caller's interrupt
+             // flag (the one that sets up the PIT), wrapped = calls made with interrupts off. 0/0 means the
+-- 
+2.47.3
+

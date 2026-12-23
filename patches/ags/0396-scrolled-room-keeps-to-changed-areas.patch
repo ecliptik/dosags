@@ -1,0 +1,106 @@
+From 751b339602d9b00e62bc6a52015879f8e269ef4d Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Tue, 22 Dec 2026 13:12:15 -0800
+Subject: [PATCH] DOS-PORT: patch 0396 -- unchanged entries keep to the changed
+ areas in a scrolled room too (DOSAGS_SCROLL_CLIP)
+
+WHY: 0369 draws a character that stands still only inside the areas something else changed, but not when the room
+camera has scrolled: the driver's same-space test wants a batch offset of 0, and then draws it in full. An
+unchanged GUI or cover above it is still drawn only inside the changed areas, so outside them the buffer holds
+the character without its cover, and a later push of that area shows it. Found in Shards of God, room 6, with
+room objects on the same path (0397): the scene showed through a black cover.
+
+WHAT: an entry's place already includes the batch offset, so the boxes fit it whenever the surface is the screen
+or a full-size region of it. After a batch that is stretched over its parent (a scaled room) the flagged entries
+of that composite are drawn in full. DOSAGS_SCROLL_CLIP=0 is the old behaviour.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Engine/gfx/ali3dsw.cpp | 34 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/Engine/gfx/ali3dsw.cpp b/Engine/gfx/ali3dsw.cpp
+index c02a8c618..61d9651d0 100644
+--- a/Engine/gfx/ali3dsw.cpp
++++ b/Engine/gfx/ali3dsw.cpp
+@@ -87,6 +87,27 @@ int dos_guiclip_mode()
+     }
+     return dos_gc_mode;
+ }
++// DOS-PORT patch 0396 -- flagged entries keep to the dirty boxes under a scrolled room camera too (DOSAGS_SCROLL_CLIP,
++// default on; exactly "0" = off). The boxes are in screen coordinates and so are an entry's drawAtX/Y whenever the
++// surface is the screen itself or a full-size region of it (same first pixel, same size; a nested batch draws on its
++// parent's region): the batch offset (the camera's) is already in them. The test
++// asked for offset 0 as well, so a still character (0369) in a scrolled room was drawn in full, over an unchanged GUI
++// or cover that is drawn only inside the boxes: outside them the buffer then held the character without its cover, and
++// any later push of that area showed it. The same happens after a scaled room (its own surface, stretched over the
++// parent in full): the entries after it are drawn in full in that composite.
++static int dos_gc_scroll_v = -1;
++static bool dos_gc_stretched = false;   // this composite stretched a batch surface over its parent
++static long dos_gc_scrolled = 0, dos_gc_stretch_full = 0;
++static int dos_scrollclip_mode()
++{
++    if (dos_gc_scroll_v < 0)
++    {
++        const char *e = getenv("DOSAGS_SCROLL_CLIP");
++        dos_gc_scroll_v = (e && e[0] == '0' && e[1] == 0) ? 0 : 1;
++        AGS::Common::Debug::Printf("DOS-PORT scrollclip DOSAGS_SCROLL_CLIP=%s mode=%d", (e && *e) ? e : "(default)", dos_gc_scroll_v);
++    }
++    return dos_gc_scroll_v;
++}
+ static void dos_gc_set_latch(long &why)
+ {
+     if (dos_gc_latch < 2) { dos_gc_latch_events++; why++; }
+@@ -131,6 +152,7 @@ void dos_guiclip_summary(FILE *log)
+         dos_gc_mode, dos_gc_flagged, dos_gc_skipped, dos_gc_skipped_px, dos_gc_clipped, dos_gc_full, dos_gc_latched_full,
+         dos_gc_latch_events, dos_gc_latch_alias, dos_gc_latch_buffer, dos_gc_latch_tint, dos_gc_latch_fullrestore,
+         dos_gc_boxed, dos_gc_boxes, dos_gc_fb_coarse, dos_gc_fb_whole, dos_gc_span_stretch, dos_gc_coarse_restores);
++    fprintf(log, "DOS-PORT scrollclip_final mode=%d scrolled=%ld stretch_full=%ld\n", dos_gc_scroll_v, dos_gc_scrolled, dos_gc_stretch_full);   // patch 0396
+ }
+ #endif
+ 
+@@ -739,6 +761,7 @@ void SDLRendererGraphicsDriver::RenderToBackBuffer()
+     if (dos_gc_latch > 0) dos_gc_latch--;
+     if (dos_gc_latch_fr > 0) dos_gc_latch_fr--;   // patch 0368
+     dos_cr_composites++;   // patch 0369 R2
++    dos_gc_stretched = false;   // patch 0396
+     if (virtualScreen)
+     {
+         const void *_vb = virtualScreen->GetScanLine(0);
+@@ -854,6 +877,9 @@ void SDLRendererGraphicsDriver::RenderToBackBuffer()
+             if (surface && !batch.IsParentRegion)
+             {
+                 parent_surf->StretchBlt(surface, viewport, batch.Opaque ? kBitmap_Copy : kBitmap_Transparency);
++#ifdef __DJGPP__
++                if (dos_scrollclip_mode() == 1) dos_gc_stretched = true;   // patch 0396
++#endif
+             }
+ 
+             // Back to the parent batch
+@@ -980,9 +1006,13 @@ size_t SDLRendererGraphicsDriver::RenderSpriteBatch(const ALSpriteBatch &batch,
+     // do. What actually matters is that the surface covers the same space
+     // the dirty bbox is expressed in: full size and no batch offset.
+     const bool _dp_same_space =
+-        surf_offx == 0 && surf_offy == 0 && surface && virtualScreen &&
++        ((surf_offx == 0 && surf_offy == 0) ||   // patch 0396: or the screen itself, whatever the camera's offset
++         (dos_scrollclip_mode() == 1 && surface && virtualScreen && surface->GetScanLine(0) == virtualScreen->GetScanLine(0))) &&
++        surface && virtualScreen &&
+         surface->GetWidth() == virtualScreen->GetWidth() &&
+         surface->GetHeight() == virtualScreen->GetHeight();
++    if (sprite.dos_clip_dirty && _dp_same_space && (surf_offx != 0 || surf_offy != 0)) dos_gc_scrolled++;   // patch 0396
++    if (sprite.dos_clip_dirty && dos_gc_stretched) dos_gc_stretch_full++;
+     if (sprite.dos_clip_dirty && !_dp_same_space)
+         dos_port_tick_timing.rb_clip_notvs++;
+     if (sprite.dos_clip_dirty && !dos_port_dirty.valid)
+@@ -1050,7 +1080,7 @@ size_t SDLRendererGraphicsDriver::RenderSpriteBatch(const ALSpriteBatch &batch,
+         dos_gc_flagged++;
+         if (sprite.dos_char == 2) dos_cr_drv_flagged++;   // patch 0369 R2b
+         bool _gc_clipped = false;
+-        if (dos_gc_latch == 0 && _dp_same_space &&
++        if (dos_gc_latch == 0 && _dp_same_space && !dos_gc_stretched &&
+             dos_port_dirty.valid && !dos_port_dirty.is_full && !dos_port_dirty.carry_full)
+         {
+             Rect d(dos_port_dirty.x1, dos_port_dirty.y1,
+-- 
+2.47.3
+

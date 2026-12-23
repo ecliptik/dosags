@@ -1,0 +1,186 @@
+diff --git a/Engine/media/audio/openalsource.cpp b/Engine/media/audio/openalsource.cpp
+index 644532395..d59fab981 100644
+--- a/Engine/media/audio/openalsource.cpp
++++ b/Engine/media/audio/openalsource.cpp
+@@ -45,7 +45,10 @@ OpenAlSource::~OpenAlSource()
+ 
+ bool OpenAlSource::IsEmpty() const
+ {
+-    return _voice < 0 || dos_audio_mixer_voice_queued(_voice) == 0u;
++    // DOS-PORT patch 0356: "played out", not "nothing left host-side" -- on
++    // GUS the last chunk can still be staged or sounding when queued() is 0.
++    // Same result as before on SB (an empty voice ring).
++    return _voice < 0 || dos_audio_mixer_voice_drained(_voice);
+ }
+ 
+ size_t OpenAlSource::PutData(const SoundBufferPtr &data)
+diff --git a/Engine/platform/dos/dos_audio_mixer.cpp b/Engine/platform/dos/dos_audio_mixer.cpp
+index ed0393ff4..a8a7b15b9 100644
+--- a/Engine/platform/dos/dos_audio_mixer.cpp
++++ b/Engine/platform/dos/dos_audio_mixer.cpp
+@@ -162,6 +162,20 @@ uint32_t g_null_capped = 0;
+ uint32_t g_null_vsamples[DOS_AUDIO_MIXER_MAX_VOICES] = {};
+ uclock_t g_null_vstart[DOS_AUDIO_MIXER_MAX_VOICES] = {};
+ int g_underruns = 0;
++// DOS-PORT patch 0357: GUS stream lifecycle witness -- streams opened, and opens
++// that failed (no SFX voice, or GF1 DRAM exhausted: either way that sound is silent).
++// Printed once at shutdown ("DOS-PORT gusstreams ..."); GUS path only.
++unsigned g_gus_opens = 0, g_gus_open_failures = 0;
++// DOS-PORT patch 0358: GUS streams kept for reuse instead of closed on voice release.
++// A gus_pcm_stream's two DRAM half-buffers are a session-lifetime allocation (the
++// hub module has no per-region DRAM free), so opening one per played sound -- what
++// the mixer did -- spent 8 KB of GF1 DRAM per sound for the session. A released
++// voice's stream is stopped and parked here; the next acquire takes it back.
++// Every stream ever opened is in a used voice or here until shutdown, so at most
++// the peak number of simultaneous sounds is ever opened.
++gus_pcm_stream *g_gus_spare[DOS_AUDIO_MIXER_MAX_VOICES];
++int g_gus_nspare = 0;
++unsigned g_gus_reuses = 0;
+ // DOS-PORT patch 0252: PCM chunk accounting. Every chunk mixed while a voice
+ // was active. SDL 0192 keeps the SB silence gate off while content is active,
+ // so each of them must reach the device: pcm_irqs == mixed is exact accounting
+@@ -305,6 +319,8 @@ bool dos_audio_mixer_init()
+         v = Voice();
+     g_underruns = 0;
+     g_drains = 0;
++    g_gus_opens = g_gus_open_failures = 0; // DOS-PORT patch 0357
++    g_gus_reuses = 0;                       // DOS-PORT patch 0358 (g_gus_spare is emptied by shutdown)
+     g_mixed_chunks = g_mixed_zero = g_mixed_quiet = 0;   // patch 0252
+     g_owed_silent_irqs = 0;
+     g_owed_at_snap = false;
+@@ -411,6 +427,9 @@ void dos_audio_mixer_shutdown()
+         Debug::Printf(kDbgMsg_Info, "DOS-PORT midionly drained_chunks=%u underruns=%d drains=%d capped_gaps=%u",
+             (unsigned)g_mixed_chunks, g_underruns, g_drains, (unsigned)g_null_capped);
+     g_null_open = false;
++    if (g_gus_open) // DOS-PORT patch 0357 (reuses=: patch 0358)
++        Debug::Printf(kDbgMsg_Info, "DOS-PORT gusstreams opens=%u open_failures=%u reuses=%u", g_gus_opens,
++            g_gus_open_failures, g_gus_reuses);
+     if (g_stream)
+     {
+         SDL_DestroyAudioStream(g_stream);
+@@ -422,6 +441,11 @@ void dos_audio_mixer_shutdown()
+             gus_pcm_stream_close(v.gus_stream);
+         v = Voice();
+     }
++    while (g_gus_nspare > 0) // DOS-PORT patch 0358
++    {
++        gus_pcm_stream_close(g_gus_spare[--g_gus_nspare]);
++        g_gus_spare[g_gus_nspare] = nullptr;
++    }
+     g_gus_open = false;
+ }
+ 
+@@ -444,9 +468,24 @@ int dos_audio_mixer_voice_acquire()
+             // DOS_AUDIO_MIXER_MAX_VOICES -- see dos_audio_mixer.h's own
+             // "Voice-budget tension" comment) surfaces as acquire failure,
+             // same "every voice is in use" contract as SB's fixed 8.
+-            gus_pcm_stream *gs = gus_pcm_stream_open(DOS_AUDIO_MIXER_RATE, DOS_AUDIO_MIXER_CHANNELS, GUS_STREAM_CHUNK_BYTES);
+-            if (!gs)
+-                return -1;
++            gus_pcm_stream *gs = nullptr;
++            if (g_gus_nspare > 0) // DOS-PORT patch 0358: reuse a parked stream first
++            {
++                gs = g_gus_spare[--g_gus_nspare];
++                g_gus_spare[g_gus_nspare] = nullptr;
++                gus_pcm_stream_set_volume(gs, 1.0f); // a fresh Voice's gain
++                g_gus_reuses++;
++            }
++            else
++            {
++                gs = gus_pcm_stream_open(DOS_AUDIO_MIXER_RATE, DOS_AUDIO_MIXER_CHANNELS, GUS_STREAM_CHUNK_BYTES);
++                if (!gs)
++                {
++                    g_gus_open_failures++; // DOS-PORT patch 0357
++                    return -1;
++                }
++                g_gus_opens++; // DOS-PORT patch 0357
++            }
+             g_voices[i] = Voice();
+             g_voices[i].used = true;
+             g_voices[i].gus_stream = gs;
+@@ -484,7 +523,15 @@ void dos_audio_mixer_voice_release(int voice)
+         g_null_vstart[voice] = 0;
+     }
+     if (g_voices[voice].gus_stream)
+-        gus_pcm_stream_close(g_voices[voice].gus_stream);
++    {
++        // DOS-PORT patch 0358: park the stream (stopped: silent, pending and
++        // staged data dropped) for the next acquire instead of closing it.
++        gus_pcm_stream_stop(g_voices[voice].gus_stream);
++        if (g_gus_nspare < DOS_AUDIO_MIXER_MAX_VOICES)
++            g_gus_spare[g_gus_nspare++] = g_voices[voice].gus_stream;
++        else
++            gus_pcm_stream_close(g_voices[voice].gus_stream); // cannot happen: at most one stream per voice
++    }
+     g_voices[voice] = Voice();
+ }
+ 
+@@ -562,6 +609,24 @@ void dos_audio_mixer_voice_set_source_done(int voice, bool done)
+     if (voice < 0 || voice >= DOS_AUDIO_MIXER_MAX_VOICES || !g_voices[voice].used)
+         return;
+     g_voices[voice].source_done = done;
++    // DOS-PORT patch 0356: end of the clip's data -- have the GUS stream pad
++    // and stage its partial tail instead of holding it forever.
++    if (done && g_voices[voice].gus_stream)
++        gus_pcm_stream_flush(g_voices[voice].gus_stream);
++}
++
++bool dos_audio_mixer_voice_drained(int voice)
++{
++    if (voice < 0 || voice >= DOS_AUDIO_MIXER_MAX_VOICES || !g_voices[voice].used)
++        return true;
++    const Voice &v = g_voices[voice];
++    // DOS-PORT patch 0356: GUS -- the stream has played out AND the source has
++    // no more data (set every poll by AudioPlayer::Poll before it asks).
++    // gus_pcm_stream_drained() alone also reads true after a genuine mid-clip
++    // underrun with nothing pending, which must not end the sound.
++    if (v.gus_stream)
++        return v.source_done && gus_pcm_stream_drained(v.gus_stream);
++    return v.ring.size() - v.read_pos == 0u;
+ }
+ 
+ void dos_audio_mixer_voice_set_volume(int voice, float volume)
+@@ -845,6 +910,11 @@ void dos_audio_mixer_pump()
+             gus_pcm_stream_pump(v.gus_stream);
+             total_underruns += gus_pcm_stream_underrun_count(v.gus_stream);
+         }
++        // DOS-PORT patch 0358: parked streams keep their counts, so the field
++        // stays a whole-session total instead of losing a sound's misses when
++        // its voice is released.
++        for (int i = 0; i < g_gus_nspare; i++)
++            total_underruns += gus_pcm_stream_underrun_count(g_gus_spare[i]);
+         g_underruns = total_underruns;
+         // Deliberately NO SDL_DOSAudioPump() here -- that services the DOS
+         // SB ring/ISR, which does not exist under GUS (see sys_audio_init()'s
+diff --git a/Engine/platform/dos/dos_audio_mixer.h b/Engine/platform/dos/dos_audio_mixer.h
+index 1165f3660..1e61b880b 100644
+--- a/Engine/platform/dos/dos_audio_mixer.h
++++ b/Engine/platform/dos/dos_audio_mixer.h
+@@ -146,6 +146,14 @@ size_t dos_audio_mixer_voice_queued(int voice);
+ 
+ // DOS-PORT patch 0377: one "DOS-PORT voicering ..." line (the ring bound's witness) to `log` (RUNMANI.LOG at exit).
+ void dos_audio_mixer_ring_report(FILE *log);
++// DOS-PORT patch 0356: true once everything written to the voice has been
++// played out -- the "sound is over" signal. SB: the voice ring is empty
++// (identical to queued() == 0, as before). GUS: the source is done (patch
++// 0198's flag) AND gus_pcm_stream_drained() -- nothing pending host-side, no
++// half staged in GF1 DRAM, voice finished.
++// queued() == 0 is NOT that on GUS: the last chunk can still be staged or
++// sounding, and before 0356 a sub-chunk tail never left the pending buffer.
++bool dos_audio_mixer_voice_drained(int voice);
+ // Marks the voice active (mixed into the output) or inactive (silent,
+ // ring left untouched so a Pause() can Resume() without losing data).
+ void dos_audio_mixer_voice_set_active(int voice, bool active);
+@@ -156,7 +164,11 @@ void dos_audio_mixer_voice_set_volume(int voice, float volume);
+ // Tells the mixer the voice's source has no more data to hand over (the
+ // decoder reached end of data and nothing is pending). Only changes how an
+ // empty ring is counted: a drain (clip ended) or an underrun (starved
+-// mid-clip). Cleared by dos_audio_mixer_voice_stop().
++// mid-clip). Cleared by dos_audio_mixer_voice_stop(). DOS-PORT patch 0356:
++// on GUS, done=true also calls gus_pcm_stream_flush(), which pads the
++// clip's final partial chunk with silence so it is uploaded and played
++// (the stream only uploads full chunks). Idempotent; the caller sets it
++// every poll.
+ void dos_audio_mixer_voice_set_source_done(int voice, bool done);
+ 
+ // Services every active voice. SB: mixes every active voice's pending PCM

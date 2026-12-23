@@ -1,0 +1,27 @@
+diff --git a/src/audio/dos/SDL_dosaudio_sb.c b/src/audio/dos/SDL_dosaudio_sb.c
+index b5b16d7c7..a316af077 100644
+--- a/src/audio/dos/SDL_dosaudio_sb.c
++++ b/src/audio/dos/SDL_dosaudio_sb.c
+@@ -2297,6 +2297,10 @@ static bool MidiRtcInstall(Uint32 gap_us)
+     if (g_rtc_installed) {
+         return true;
+     }
++    if (SDL_getenv("DOSAGS_STACKPROF")) { /* LAB ONLY: the stack sampler owns IRQ 8 */
++        dos_port_dbg_log("audio: RTC pump refused -- the stack sampler owns IRQ 8");
++        return false;
++    }
+     if (_farpeekb(_dos_ds, MDQ_BDA_WAIT_ACTIVE) & 0x01) {
+         dos_port_dbg_log("audio: patch 0260 RTC pump refused -- a BIOS INT 15h wait is in progress");
+         return false;
+@@ -2909,6 +2913,11 @@ void SDL_DOSMidiDeferRtcStats(Uint32 *rate_hz, Uint32 *gap_us, Uint32 *ticks, Ui
+    INT 15h/86h (SDL_systimer.c). */
+ bool SDL_DOSMidiRtcAvoidBiosWait(void)
+ {
++    { /* LAB ONLY: the stack sampler owns IRQ 8 */
++        static int prof = -1;
++        if (prof < 0) prof = SDL_getenv("DOSAGS_STACKPROF") ? 1 : 0;
++        if (prof) return true;
++    }
+     return g_rtc_installed && g_rtc_nobioswait;
+ }
+ 

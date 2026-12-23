@@ -1,0 +1,129 @@
+From f069a019949cf4c3edb4d4b9d52b64538a48727d Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Thu, 5 Nov 2026 17:25:43 -0800
+Subject: [PATCH] dos: patch 0270 -- GUS: convert 8-bit uploads to the GF1's
+ signed format
+
+The GF1 plays DRAM samples as two's-complement SIGNED at both widths
+(the Gravis SDK converts PC-style unsigned 8-bit data with the DMA control
+register's invert-MSB bit, reg 0x41 bit 7, or on the host). SDL_dosgus.h's
+own contract says 8-bit samples are handed UNSIGNED (SDL_DOSGUS_16BIT: "else
+8-bit unsigned"), and every caller does so: shared/audio gus_pcm_stream
+(0x80 silence, AGS PCM), gus_sink's 8-bit .pat path (signed -> xor 0x80), and
+doskutsu's Pixtone SFX. But gus_upload_to() wrote both widths VERBATIM: the
+default PIO path pokes the bytes unchanged, and the opt-in DMA path programs
+reg 0x41 = 0x01 (bit 7 clear). So every 8-bit sample played with its MSB
+inverted, and 0x80 "silence" played as -128, a full-scale DC level.
+DOSBox-X shows it: a PCM-only capture of dosags' GUS stream has mean -11,559
+(int16) and matches the footstep clip only when its bytes are read as
+signed (r 0.88 vs 0.49). The driver's 0x00/0xFF test tone reads as 0/-1:
+inaudible. On the rig it would explain GUSC16's K3 (sound 3 not found).
+16-bit data is already signed and is unchanged; 16-bit .pat music is not
+affected.
+
+8-bit data now has its sign bit flipped during the upload: per byte on
+PIO, in the bounce copy on DMA. The DMA-control invert bit is deliberately
+not used, so both transports share one mechanism and nothing depends on a
+PicoGUS firmware or an emulator implementing that bit. SDL_dosgus.h states
+the upload format. Callers must not pre-flip 8-bit data.
+
+Rounds G1/G2 (2026-11-06) recorded this patch as falsified: sound 3 was not
+found on the rig with it or without it. Those cells ran with
+SDL_HINT_DOS_GUS_PIO_AUTOINC=1 (ags 0074's default), and the PicoGUS v4.1.1
+source, like DOSBox-X, never advances the DRAM address on a 3X7 write, so no
+sample was uploaded intact and the pair could not test the sign. PicoGUS reads
+8-bit samples as signed (gus-x.cpp LoadSample8). Repeated in DOSBox-X with
+AUTOINC=0 (2026-12-21, same two binaries): capture mean -4,800 to -12,800
+without the patch, within +/-175 with it, and the music matches its reference
+(chroma 0.892 vs 0.573 transposed) as it does with no effects at all.
+
+Not yet confirmed on the rig with working uploads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/SDL3/SDL_dosgus.h        |  4 ++++
+ src/audio/dos/SDL_dosaudio_gus.c | 28 +++++++++++++++++++++++-----
+ 2 files changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/include/SDL3/SDL_dosgus.h b/include/SDL3/SDL_dosgus.h
+index f63d49213..fc78463f3 100644
+--- a/include/SDL3/SDL_dosgus.h
++++ b/include/SDL3/SDL_dosgus.h
+@@ -68,6 +68,10 @@ extern "C" {
+ /* Flags for SDL_DOSGusStartVoice(). */
+ #define SDL_DOSGUS_LOOP   0x01u /* loop start..end (else one-shot, stop at end) */
+ #define SDL_DOSGUS_16BIT  0x02u /* sample is 16-bit signed (else 8-bit unsigned) */
++/* Sample format at the upload calls (UploadSample/OverwriteSample): 8-bit data is
++   handed UNSIGNED (0x80 = silence) and 16-bit data SIGNED. The driver converts 8-bit
++   to the GF1's native signed format during the upload (patch 0270); callers must not
++   pre-flip it. */
+ #define SDL_DOSGUS_BIDI   0x04u /* bidirectional (ping-pong) loop */
+ #define SDL_DOSGUS_IRQ    0x08u /* accepted but NO-OP: the IRQ-independent driver never enables wave-end IRQs (poll voice_active_mask instead) */
+ 
+diff --git a/src/audio/dos/SDL_dosaudio_gus.c b/src/audio/dos/SDL_dosaudio_gus.c
+index 9b849df37..08f095457 100644
+--- a/src/audio/dos/SDL_dosaudio_gus.c
++++ b/src/audio/dos/SDL_dosaudio_gus.c
+@@ -665,7 +665,7 @@ static Uint32 gus_dram_alloc(Uint32 len, int is16bit)
+    re-enable between bursts, so a large per-song .pat upload can't starve the
+    PIT clock / cooperative scheduler. Per-byte address re-set: no auto-
+    increment assumption (matches the proven detection mechanism). */
+-static void gus_upload_pio(Uint32 dram_addr, const Uint8 *src, Uint32 len)
++static void gus_upload_pio(Uint32 dram_addr, const Uint8 *src, Uint32 len, Uint8 xor_mask)
+ {
+     Uint32 i = 0;
+     const bool autoinc = g_gus_pio_autoinc;
+@@ -689,7 +689,7 @@ static void gus_upload_pio(Uint32 dram_addr, const Uint8 *src, Uint32 len)
+             if (!autoinc) {
+                 gus_set_dram_addr(dram_addr + i + j);
+             }
+-            outportb(GUS_P3X7_DRAMIO(g_gus_base), src[i + j]);
++            outportb(GUS_P3X7_DRAMIO(g_gus_base), (Uint8)(src[i + j] ^ xor_mask)); /* patch 0270 */
+         }
+         DOS_EnableInterrupts();
+         i += burst;
+@@ -742,6 +742,18 @@ static bool gus_upload_dma(Uint32 dram_addr, const Uint8 *src, Uint32 len)
+             nbytes = GUS_DMA_CHUNK;
+         }
+         SDL_memcpy(bounce, src + off, nbytes);
++        /* patch 0270: 8-bit unsigned (the API's input format) -> the GF1's
++           native 8-bit SIGNED, flipped in the bounce copy rather than with the
++           GF1 DMA-control invert-MSB bit (reg 0x41 bit 7): one mechanism for
++           both transports, and no dependence on whether a PicoGUS firmware or
++           an emulator implements that bit. This path only ever carries 8-bit
++           data (gus_upload_to gates it on !is16bit). */
++        {
++            Uint32 k;
++            for (k = 0; k < nbytes; k++) {
++                bounce[k] ^= 0x80u;
++            }
++        }
+         dma_bytes = nbytes - 1;
+ 
+         DOS_DisableInterrupts();
+@@ -1229,8 +1241,14 @@ bool SDL_DOSGusVoiceActive(int voice)
+    this patch existed as a separate function. */
+ static void gus_upload_to(Uint32 dram_addr, const void *data, Uint32 len, int is16bit)
+ {
+-    /* uploaded VERBATIM -- no sign conversion (caller hands native GF1 format:
+-       8-bit unsigned / 16-bit signed). DEFAULT path = PIO (#36): proven on real
++    /* patch 0270: the caller hands the API's format (SDL_dosgus.h: 8-bit
++       UNSIGNED / 16-bit signed). The GF1 plays DRAM samples as two's-complement
++       SIGNED at both widths, so 8-bit data has its sign bit flipped on the way
++       in (PIO: per byte; DMA: in the bounce copy); 16-bit data is already
++       signed and goes in verbatim. Before 0270 both widths went in verbatim, so
++       every 8-bit sample played with its MSB inverted and 0x80 "silence"
++       played as -128, a full-scale DC level (DOSBox-X: capture mean -11,559,
++       dosags gus-pcm-fix review note, open item 3). DEFAULT path = PIO (#36): proven on real
+        HW (same mechanism as detection's DRAM poke/peek) and immune to the ISA
+        8237 64KB-page crash. DMA (64KB-safe chunked) is OPT-IN via
+        SDL_HINT_DOS_GUS_DMA_UPLOAD=1, and only for 8-bit samples >= the
+@@ -1265,7 +1283,7 @@ static void gus_upload_to(Uint32 dram_addr, const void *data, Uint32 len, int is
+     if (want_dma && gus_upload_dma(dram_addr, (const Uint8 *)data, len)) {
+         /* uploaded via DMA */
+     } else {
+-        gus_upload_pio(dram_addr, (const Uint8 *)data, len);
++        gus_upload_pio(dram_addr, (const Uint8 *)data, len, is16bit ? 0x00u : 0x80u); /* patch 0270 */
+     }
+ }
+ 

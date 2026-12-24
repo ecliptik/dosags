@@ -1,0 +1,60 @@
+From ec0b2360f8f4c9b9f636ab1621d2719ddfea066a Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 21:43:13 -0800
+Subject: [PATCH] DOS-PORT: patch 0405 -- copied files are the same as the
+ original
+
+ags_file_copy opened both files without O_BINARY. DJGPP then turns every 0x0A
+into 0x0D 0x0A and stops at 0x1A, so a copied savegame could not be loaded
+("Component data size mismatch"). Hit by CopySaveSlot, File.Copy, and the copy
+of the restart point when the save directory is set. Without --user-data-dir
+that copy goes onto the file itself, at every start.
+Copying over a longer file also left its old end behind; cut it off.
+
+Test: tests/harness/gate-copy.sh.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Common/util/stdio_compat.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/Common/util/stdio_compat.c b/Common/util/stdio_compat.c
+index f8c6bc529..84b33c84b 100644
+--- a/Common/util/stdio_compat.c
++++ b/Common/util/stdio_compat.c
+@@ -584,10 +584,19 @@ int ags_file_copy(const char *src, const char *dst, int overwrite)
+     char buf[4096]; // CHECKME: larger buffer? malloc a bigger one on heap?
+     ssize_t read_num; // read returns -1 if there was an error, so we need a signed type.
+ 
++#if AGS_PLATFORM_OS_DOS
++    /* DOS-PORT 0405: DJGPP opens files as text by default: every 0x0A became 0x0D 0x0A and 0x1A
++       ended the copy, so copied savegames (CopySaveSlot, the restart point) could not be loaded */
++    fd_src = open(src, O_RDONLY | O_BINARY);
++    if (fd_src < 0)
++        return -1;
++    dst_flags = O_WRONLY | O_CREAT | O_BINARY;
++#else
+     fd_src = open(src, O_RDONLY);
+     if (fd_src < 0)
+         return -1;
+     dst_flags = O_WRONLY | O_CREAT;
++#endif
+     if (!overwrite)
+         dst_flags |= O_EXCL;
+     fd_dst = open(dst, dst_flags, 0666);
+@@ -612,6 +621,12 @@ int ags_file_copy(const char *src, const char *dst, int overwrite)
+         } while (read_num > 0);
+     }
+ 
++#if AGS_PLATFORM_OS_DOS
++    /* DOS-PORT 0405: over a longer file, its old end stayed behind the copy. Not O_TRUNC above:
++       src and dst may be the same file (the restart point, when the save directory stays the same) */
++    if (read_num == 0 && ftruncate(fd_dst, lseek(fd_dst, 0, SEEK_CUR)) != 0)
++        read_num = -1;
++#endif
+     close(fd_src);
+     if (close(fd_dst) < 0)
+         return -1;
+-- 
+2.47.3
+

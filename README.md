@@ -39,7 +39,8 @@ an ATI Mach64, measured through vcctrl with sound on, each colour depth holds
 
 Of the games tested, Trilby's Notes is 8-bit; 5 Days a Stranger, 7 Days a Skeptic, Maniac Mansion Deluxe and AGS Quest
 are 16-bit; Shards of God and If on a Winter's Night, Four Travelers are 32-bit. **v0.1 and v0.1.1 show 8-bit games at
-a quarter of their brightness;** fixed in the source (ags 0401), next release v0.1.2.
+a quarter of their brightness;** fixed in v0.1.2 (ags 0401). **v0.1 to v0.1.2 need `--user-data-dir SAVES` (an existing
+directory) to start at all;** fixed in v0.1.3 (ags 0403).
 
 The bar is both figures within 39.2-40.8. Every cell had clean audio
 counters and a clean camera witness. A scored 640x480 capture listen passed

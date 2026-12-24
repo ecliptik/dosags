@@ -1,0 +1,58 @@
+From e84068f7702ad316f11a0566bc784cb285b46647 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 18:00:00 -0800
+Subject: [PATCH] DOS-PORT: patch 0404 -- saves outside the game directory:
+ --user-data-dir ..\SAVES
+
+With 0402 a backslash separates directories, so "..\SAVES" has a ".." section,
+which CreateAllDirectories refuses; the setting was dropped without a word and
+the saves went to the game directory. (With "../SAVES" that was always so.)
+Resolve such a path to a full one first; the last directory is made if missing.
+
+Shards on real MS-DOS in DOSBox-X needed 18.5 s instead of 10.1 s for its first
+save, because the saves went to the directory with all the games.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Engine/ac/file.cpp | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/Engine/ac/file.cpp b/Engine/ac/file.cpp
+index 8ff9d0fdb..38ca6619a 100644
+--- a/Engine/ac/file.cpp
++++ b/Engine/ac/file.cpp
+@@ -594,6 +594,31 @@ inline FSLocation MakeDefaultDataDir(const FSLocation &def_dir)
+ // Constructs data dir using rules for the user-specified location
+ inline FSLocation MakeUserDataDir(const String &user_dir)
+ {
++#if AGS_PLATFORM_OS_DOS
++    // DOS-PORT 0404: "..\SAVES" leads out of the game dir, and CreateAllDirectories
++    // refuses any "..", so the setting was dropped without a word. Resolve it here.
++    // The last directory is made if it is missing, its parent must exist.
++    if (Path::IsRelativePath(user_dir))
++    {
++        String fixed_dir = user_dir;
++        Path::FixupPath(fixed_dir);
++        bool goes_up = false;
++        for (const auto &section : Path::Split(fixed_dir))
++            goes_up |= section == "..";
++        if (goes_up)
++        {
++            const String full = Path::MakePathNoSlash(
++                Path::MakeAbsolutePath(Path::ConcatPaths(ResPaths.DataDir, fixed_dir)));
++            const String name = Path::GetFilename(full);
++            if (name.IsEmpty())
++                return FSLocation(full); // the root of a drive
++            String parent = Path::GetParent(full);
++            if (parent.GetLast() == ':')
++                parent.AppendChar('/');
++            return FSLocation(parent, name);
++        }
++    }
++#endif
+     // If user-set location is inside game dir, then form a relative path
+     if (Path::IsRelativePath(user_dir))
+         return FSLocation(ResPaths.DataDir).Concat(user_dir);
+-- 
+2.47.3
+

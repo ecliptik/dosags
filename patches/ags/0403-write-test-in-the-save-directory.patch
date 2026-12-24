@@ -1,0 +1,34 @@
+From d8936d160ec8a577d440e4f7369e0b32fb7b6712 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 17:11:01 -0800
+Subject: [PATCH] DOS-PORT: patch 0403 -- start without --user-data-dir: a
+ valid name for the write test
+
+AGS.EXE run from the game's directory with no --user-data-dir stopped with
+"Unable to write in the savegame directory". check_write_access joined the
+save directory "." and "tmptest.tmp" without a slash; ".tmptest.tmp" is not a
+DOS name, so creating it always failed (MS-DOS 6.22 and DOSBox-X). v0.1,
+v0.1.1 and v0.1.2 have this. Join with ConcatPaths.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Engine/main/engine.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/Engine/main/engine.cpp b/Engine/main/engine.cpp
+index adf5659cb..13e1ef3da 100644
+--- a/Engine/main/engine.cpp
++++ b/Engine/main/engine.cpp
+@@ -560,7 +560,8 @@ int check_write_access() {
+   String svg_dir = get_save_game_directory();
+   if (platform->GetDiskFreeSpaceMB(svg_dir) < 2)
+     return 0;
+-  String tempPath = String::FromFormat("%s""tmptest.tmp", svg_dir.GetCStr());
++  // DOS-PORT 0403: the save dir may come without a trailing slash ("."), and ".tmptest.tmp" is no DOS name
++  String tempPath = Path::ConcatPaths(svg_dir, "tmptest.tmp");
+   auto temp_s = File::CreateFile(tempPath);
+   if (!temp_s)
+     return 0;
+-- 
+2.47.3
+

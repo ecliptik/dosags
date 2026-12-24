@@ -1,0 +1,90 @@
+From e0a3b3646a0c81649452cd108338eaa044b5b124 Mon Sep 17 00:00:00 2001
+From: Micheal Waltz <micheal@ecliptik.com>
+Date: Wed, 23 Dec 2026 17:02:05 -0800
+Subject: [PATCH] DOS-PORT: patch 0402 -- full DOS paths: drive letters and
+ backslashes count
+
+AGS.EXE C:\DIR\GAME.AGS ended with "Main game file not found", and
+--user-data-dir C:\DIR was ignored, so saves landed in the current directory.
+IsRelativePath and FixupPath knew drive letters and backslashes on Windows
+only, and canonicalize_filename, which knows only '/' in our Allegro build,
+took such a path for a file name in the current directory. Treat both as on
+Windows, and turn backslashes round before canonicalizing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Common/util/path.cpp | 13 +++++++++----
+ Common/util/path.h   |  3 ++-
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/Common/util/path.cpp b/Common/util/path.cpp
+index 198750dc9..5638fb798 100644
+--- a/Common/util/path.cpp
++++ b/Common/util/path.cpp
+@@ -150,7 +150,7 @@ bool IsRelativePath(const String &path)
+ 
+     // Filenames that contain a device separator (DOS/Windows)
+     // or start with a '/' (Unix) are considered absolute.
+-#if AGS_PLATFORM_OS_WINDOWS
++#if AGS_PLATFORM_OS_WINDOWS || AGS_PLATFORM_OS_DOS // DOS-PORT 0402
+    if (path.FindChar(PATH_DEVICE_SEPARATOR) != String::NoIndex)
+       return false;
+ #endif
+@@ -163,7 +163,7 @@ bool IsOnlyFilename(const String &path)
+ {
+     if (!IsRelativePath(path))
+         return false;
+-#if AGS_PLATFORM_OS_WINDOWS
++#if AGS_PLATFORM_OS_WINDOWS || AGS_PLATFORM_OS_DOS // DOS-PORT 0402
+     return (path.FindChar('/') == String::NoIndex) && (path.FindChar(PATH_ALT_SEPARATOR) == String::NoIndex);
+ #else
+     return (path.FindChar('/') == String::NoIndex);
+@@ -172,7 +172,7 @@ bool IsOnlyFilename(const String &path)
+ 
+ void FixupPath(String &path)
+ {
+-#if AGS_PLATFORM_OS_WINDOWS
++#if AGS_PLATFORM_OS_WINDOWS || AGS_PLATFORM_OS_DOS // DOS-PORT 0402
+     path.Replace('\\', '/'); // bring Windows path separators to uniform style
+ #endif
+     path.MergeSequences('/');
+@@ -182,7 +182,7 @@ String MakePathNoSlash(const String &path)
+ {
+     String dir_path = path;
+     FixupPath(dir_path);
+-#if AGS_PLATFORM_OS_WINDOWS
++#if AGS_PLATFORM_OS_WINDOWS || AGS_PLATFORM_OS_DOS // DOS-PORT 0402
+     // if the path is 'x:/' don't strip the slash
+     if (path.GetLength() == 3 && path[1u] == ':')
+         ;
+@@ -211,6 +211,11 @@ String MakeAbsolutePath(const String &path)
+     }
+     // canonicalize_filename treats "." as "./." (file in working dir)
+     String abs_path = path == "." ? "./" : path;
++#if AGS_PLATFORM_OS_DOS
++    // DOS-PORT 0402: our Allegro only knows '/'; a path with backslashes
++    // would count as a name in the current directory
++    FixupPath(abs_path);
++#endif
+     char buf[MAX_PATH_SZ];
+     canonicalize_filename(buf, abs_path.GetCStr(), MAX_PATH_SZ);
+     abs_path = buf;
+diff --git a/Common/util/path.h b/Common/util/path.h
+index dc877cc85..8cd900064 100644
+--- a/Common/util/path.h
++++ b/Common/util/path.h
+@@ -18,9 +18,10 @@
+ #ifndef __AGS_CN_UTIL__PATH_H
+ #define __AGS_CN_UTIL__PATH_H
+ 
++#include "platform/platform.h"
+ #include "util/string.h"
+ 
+-#if AGS_PLATFORM_OS_WINDOWS
++#if AGS_PLATFORM_OS_WINDOWS || AGS_PLATFORM_OS_DOS // DOS-PORT 0402: drive letters and backslashes
+ #define PATH_ALT_SEPARATOR      ('\\')
+ #define PATH_DEVICE_SEPARATOR   (':')
+ #else
+-- 
+2.47.3
+
